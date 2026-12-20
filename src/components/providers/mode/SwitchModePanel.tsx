@@ -669,7 +669,12 @@ export function SwitchModePanel({
         {/* BLUEISH 版: 全 PC とアカウントの状況 */}
         {app === "claude" && (
           <div className="mb-3">
-            <PcStatusPanel />
+            <PcStatusPanel
+              switcher={{
+                providers,
+                onSwitch: (provider) => onSwitch(provider),
+              }}
+            />
           </div>
         )}
         <ProviderList

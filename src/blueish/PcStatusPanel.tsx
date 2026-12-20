@@ -16,6 +16,13 @@ import {
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { subscriptionApi } from "@/lib/api/subscription";
+import type { Provider } from "@/types";
+import {
+  accountProviders,
+  pickSwitchTarget,
+  shouldSuggestSwitch,
+} from "./switchTarget";
+import { SwitchCell, SwitchSuggestion, type SwitchTo } from "./AccountSwitch";
 import {
   buildAccountRows,
   buildPcRows,
@@ -308,14 +315,25 @@ function PcTable({
   );
 }
 
+/** 一覧から切り替える時に要るもの（無ければ「この PC で」の欄を出さない） */
+interface Switching {
+  thisPc: string;
+  currentAccount: string | null;
+  registered: Set<string>;
+  switching: string | null;
+  onSwitch: SwitchTo;
+}
+
 function AccountTable({
   rows,
   now,
   display,
+  switching,
 }: {
   rows: AccountRow[];
   now: number;
   display: (pc: string) => string;
+  switching: Switching | null;
 }) {
   return (
     <table className="w-full text-sm">
@@ -323,6 +341,7 @@ function AccountTable({
         <tr className="border-b border-border text-left text-xs text-fg-3">
           <th className="py-1.5 pr-3 font-medium">アカウント</th>
           <th className="py-1.5 pr-3 font-medium">状態</th>
+          {switching && <th className="py-1.5 pr-3 font-medium">この PC で</th>}
           <th className="py-1.5 pr-3 font-medium">使っている PC</th>
           <th className="py-1.5 pr-3 font-medium">週の使用率</th>
           <th className="py-1.5 pr-3 font-medium">週の再開</th>
@@ -348,6 +367,19 @@ function AccountTable({
             <td className="py-2 pr-3">
               <StateCell row={row} now={now} />
             </td>
+            {switching && (
+              <td className="py-2 pr-3">
+                <SwitchCell
+                  row={row}
+                  thisPc={switching.thisPc}
+                  isCurrent={row.id === switching.currentAccount}
+                  registered={switching.registered.has(row.id)}
+                  switching={switching.switching}
+                  onSwitch={switching.onSwitch}
+                  display={display}
+                />
+              </td>
+            )}
             <td className="py-2 pr-3">
               {row.usedBy.length > 0 ? (
                 <div className="flex flex-wrap gap-1">
@@ -400,8 +432,17 @@ function AccountTable({
   );
 }
 
-export function PcStatusPanel() {
+export interface PcStatusPanelProps {
+  /** この PC の Claude のカードと、カードの「使用」と同じ切り替え。渡すと一覧から切り替えられる */
+  switcher?: {
+    providers: Record<string, Provider>;
+    onSwitch: (provider: Provider) => unknown;
+  };
+}
+
+export function PcStatusPanel({ switcher }: PcStatusPanelProps = {}) {
   const [now, setNow] = useState(() => Date.now());
+  const [switchingId, setSwitchingId] = useState<string | null>(null);
   const [open, setOpen] = useState(true);
   const [progress, setProgress] = useState<{
     done: number;
@@ -461,6 +502,44 @@ export function PcStatusPanel() {
     );
   };
   const display = (pc: string) => (board ? pcDisplay(board, pc) : pc);
+
+  // 一覧からの切り替え: アカウントを結び付けたカードへ、カードの「使用」と同じ切り替えをする
+  const byAccount = useMemo(
+    () => (switcher ? accountProviders(switcher.providers) : null),
+    [switcher?.providers],
+  );
+  const switchTo: SwitchTo = async (accountId) => {
+    const provider = byAccount?.get(accountId);
+    if (!switcher || !provider) return;
+    setSwitchingId(accountId);
+    try {
+      await switcher.onSwitch(provider);
+    } finally {
+      setSwitchingId(null);
+      // 失敗はカードの切り替えと同じ通知が出る。どちらでも、この PC の今のアカウントを読み直して書き出す
+      await query.refetch();
+    }
+  };
+  const thisPcStatus = board?.pcs.find((pc) => pc.pc === board.thisPc);
+  const currentAccount = thisPcStatus?.currentAccount ?? null;
+  const currentRow =
+    accountRows.find((row) => row.id === currentAccount) ?? null;
+  const switching: Switching | null =
+    board && byAccount
+      ? {
+          thisPc: board.thisPc,
+          currentAccount,
+          registered: new Set(byAccount.keys()),
+          switching: switchingId,
+          onSwitch: switchTo,
+        }
+      : null;
+  const suggestion =
+    switching && shouldSuggestSwitch(currentRow)
+      ? pickSwitchTarget(accountRows, switching.thisPc, currentAccount, (id) =>
+          switching.registered.has(id),
+        )
+      : null;
 
   return (
     <section className="rounded-xl border border-border bg-surface p-4">
@@ -531,6 +610,18 @@ export function PcStatusPanel() {
           )}
           {board && (
             <>
+              {suggestion && (
+                <SwitchSuggestion
+                  current={currentRow}
+                  currentLabel={
+                    pcRows.find((row) => row.isThisPc)?.currentLabel ?? null
+                  }
+                  target={suggestion}
+                  switching={switchingId}
+                  onSwitch={switchTo}
+                  display={display}
+                />
+              )}
               <div>
                 <div className="mb-1 text-xs font-medium text-fg-2">
                   PC ごと
@@ -548,6 +639,7 @@ export function PcStatusPanel() {
                     rows={accountRows}
                     now={now}
                     display={display}
+                    switching={switching}
                   />
                 </div>
               </div>
@@ -557,6 +649,8 @@ export function PcStatusPanel() {
                 {board.published ? " ・ この PC の状況を書き出しました" : ""}
                 。時刻はこの PC
                 の時間帯。リセット券は取得できたアカウントだけ数を表示します。
+                {switching &&
+                  "「この PC で使う」はカードの「使用」と同じ切り替えです。切り替えた後に起動した Claude Code から、そのアカウントを使います（開いている Claude Code は起動し直してください）。"}
               </div>
             </>
           )}

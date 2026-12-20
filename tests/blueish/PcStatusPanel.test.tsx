@@ -1,22 +1,43 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, within } from "@testing-library/react";
+import { render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { http, HttpResponse } from "msw";
-import { describe, expect, it } from "vitest";
-import { PcStatusPanel } from "@/blueish/PcStatusPanel";
+import { describe, expect, it, vi } from "vitest";
+import {
+  PcStatusPanel,
+  type PcStatusPanelProps,
+} from "@/blueish/PcStatusPanel";
+import type { Provider } from "@/types";
 import { server } from "../msw/server";
 
 const now = Date.now();
 const inTwoDays = new Date(now + 2 * 86_400_000).toISOString();
 
-function renderPanel() {
+function renderPanel(props: PcStatusPanelProps = {}) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   });
   return render(
     <QueryClientProvider client={client}>
-      <PcStatusPanel />
+      <PcStatusPanel {...props} />
     </QueryClientProvider>,
   );
+}
+
+function accountCard(accountId: string): Provider {
+  return {
+    id: `card-${accountId}`,
+    name: accountId,
+    settingsConfig: { env: {} },
+    category: "official",
+    meta: {
+      authBinding: {
+        source: "managed_account",
+        authProvider: "claude_official",
+        accountId,
+      },
+    },
+  };
 }
 
 describe("PcStatusPanel", () => {
@@ -104,5 +125,127 @@ describe("PcStatusPanel", () => {
         /ほかの PC との共有ができていません.*gh が見つかりません/,
       ),
     ).toBeInTheDocument();
+  });
+
+  it("上限のアカウントを使っている時は切り替えを勧め、一覧の「この PC で使う」でもカードと同じ切り替えをする", async () => {
+    let syncs = 0;
+    server.use(
+      http.post("http://tauri.local/pc_status_sync", () => {
+        syncs += 1;
+        const usage = (id: string, weeklyPct: number) => ({
+          id,
+          email: `${id.slice(0, 1)}@example.com`,
+          weeklyPct,
+          weeklyResetsAt: inTwoDays,
+          requiresReauth: false,
+          queriedAt: now,
+        });
+        return HttpResponse.json({
+          thisPc: "mac-studio",
+          repo: "owner/status",
+          published: false,
+          error: null,
+          pcs: [
+            {
+              pc: "mac-studio",
+              updatedAt: now,
+              appVersion: "4.0.59",
+              currentAccount: "a:1",
+              accounts: [
+                usage("a:1", 100),
+                usage("b:1", 20),
+                usage("c:1", 5),
+                usage("d:1", 30),
+              ],
+            },
+            {
+              pc: "macbook",
+              updatedAt: now,
+              appVersion: "4.0.59",
+              currentAccount: "c:1",
+              accounts: [],
+            },
+          ],
+        });
+      }),
+    );
+    const onSwitch = vi.fn().mockResolvedValue(undefined);
+    const providers = Object.fromEntries(
+      ["a:1", "b:1", "c:1"].map((id) => [`card-${id}`, accountCard(id)]),
+    );
+    renderPanel({ switcher: { providers, onSwitch } });
+    const user = userEvent.setup();
+
+    // 上の勧め: 空いている b を勧める（c は週 5% だが macbook が使用中なので後回し）
+    expect(
+      await screen.findByText(/この PC の a@example.com は上限です/),
+    ).toBeInTheDocument();
+    await user.click(
+      screen.getByRole("button", { name: /b@example.com に切り替える/ }),
+    );
+    expect(onSwitch).toHaveBeenCalledWith(providers["card-b:1"]);
+    // 切り替えた後、この PC の今のアカウントを読み直す
+    await waitFor(() => expect(syncs).toBe(2));
+
+    const accountTable = within(screen.getAllByRole("table")[1]);
+    const rowOf = (email: string) =>
+      within(accountTable.getByText(email).closest("tr")!);
+    expect(rowOf("a@example.com").getByText("使用中")).toBeInTheDocument();
+    expect(
+      rowOf("d@example.com").getByText("この PC に未登録"),
+    ).toBeInTheDocument();
+    expect(
+      rowOf("a@example.com").queryByRole("button", { name: "この PC で使う" }),
+    ).toBeNull();
+
+    // ほかの PC が使っているアカウントは、共用になると出してからもう一度押して切り替える
+    await user.click(
+      rowOf("c@example.com").getByRole("button", { name: "この PC で使う" }),
+    );
+    expect(onSwitch).toHaveBeenCalledTimes(1);
+    expect(
+      rowOf("c@example.com").getByText("macbook と共用になります"),
+    ).toBeInTheDocument();
+    await user.click(
+      rowOf("c@example.com").getByRole("button", { name: "共用で使う" }),
+    );
+    expect(onSwitch).toHaveBeenLastCalledWith(providers["card-c:1"]);
+  });
+
+  it("切り替えを渡さない時は「この PC で」の欄も勧めも出さない", async () => {
+    server.use(
+      http.post("http://tauri.local/pc_status_sync", () =>
+        HttpResponse.json({
+          thisPc: "mac-studio",
+          repo: "owner/status",
+          published: false,
+          error: null,
+          pcs: [
+            {
+              pc: "mac-studio",
+              updatedAt: now,
+              appVersion: "4.0.59",
+              currentAccount: "a:1",
+              accounts: [
+                {
+                  id: "a:1",
+                  email: "a@example.com",
+                  weeklyPct: 100,
+                  weeklyResetsAt: inTwoDays,
+                  requiresReauth: false,
+                  queriedAt: now,
+                },
+              ],
+            },
+          ],
+        }),
+      ),
+    );
+    renderPanel();
+    expect(
+      await screen.findByText(/使える 0 \/ 1 アカウント/),
+    ).toBeInTheDocument();
+    expect(screen.queryByText("この PC で")).toBeNull();
+    expect(screen.queryByText(/に切り替える/)).toBeNull();
   });
 });

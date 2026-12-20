@@ -13,6 +13,7 @@
 | カードの再開の欄を残り時間（「3d01h」）から曜日と時刻（「金 22:00」）に。残り時間はホバーへ | `src/components/quota/QuotaLines.tsx` の `ResetSlot`、`src/components/settings/auth/AccountQuota.tsx`、`src/index.css`（欄の幅） |
 | Tailscale の PC の一覧と突き合わせる（アプリの無い PC・オフラインの PC も行に出す） | `src-tauri/src/services/pc_status.rs` の `tailnet_pcs`、`src/blueish/pcStatus.ts` の `buildPcRows` |
 | PC にラベルを付ける（一覧の鉛筆。全 PC で共有）。アカウントのカードに、そのアカウントを使っている PC のラベルを出す | `src/blueish/PcStatusPanel.tsx` の `PcNameCell`、`src/blueish/AccountPcChips.tsx`、`src/components/providers/ProviderCard.tsx`、`pc_status.rs` の `set_label` |
+| 一覧から切り替える（アカウントの行の「この PC で使う」。カードの「使用」と同じ切り替え。ほかの PC が使っているアカウントは「共用になります」を出してからもう一度押す。上限・この PC で再ログインが要るアカウントは押せない）。この PC のアカウントが上限か使用率 90% 以上なら、一覧の上に空いているアカウントへの切り替えを出す | `src/blueish/AccountSwitch.tsx`、`src/blueish/switchTarget.ts`、`src/components/providers/mode/SwitchModePanel.tsx`（カードの切り替えを渡す） |
 | ほかの PC への入れ方の台本 | `scripts/blueish/install.sh` |
 | 各 PC の状況を非公開 repo へ書き出し、全 PC 分を読む | `src-tauri/src/services/pc_status.rs`、`src-tauri/src/commands/pc_status.rs` |
 | Claude のリセット券を使用量の返りから読む（`resets_left_total` を持つ項目） | `src-tauri/src/services/subscription.rs` の `claude_reset_credits` |
@@ -101,3 +102,5 @@ git rebase <新しい上流の tag>   # 例: v4.0.60
 ## 未確認
 
 - Claude のリセット券の数が `/api/oauth/usage` の返りのどこに入るかは、券を持つアカウントで確かめていない。`resets_left_total` を持つ項目が無いアカウントは「—」（取れていない）と表示し、0 枚とは区別する。
+- 一覧の「この PC で使う」を本物の画面で押した確かめはしていない（押すとその PC のログインが替わるため）。画面に出ること（使用中・押せる・上限で押せない）は app-20261221-1 で確かめ、押した後の動き（カードと同じ切り替えを呼ぶ・共用の確認・同期し直し）は試験で確かめた。
+- 切り替えられるのは、その PC の CC Switch にログインして登録したアカウントだけ（ほかの PC の行は「この PC に未登録」）。ログインは PC の間で移さない（「ビルド済みのアプリを入れる」の注）。

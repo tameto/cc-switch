@@ -54,9 +54,29 @@ pub async fn pc_status_sync(
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_millis() as i64;
-        let mine = pc_status::collect(&pc, current, locals, now_ms);
-        pc_status::sync(&config, mine)
+        let mut mine = pc_status::collect(&pc, current, locals, now_ms);
+        // Tailscale から PC の一覧（台数とオンラインかどうか）。アカウントは各 PC の書き出しから
+        let tailnet = pc_status::tailnet_pcs();
+        mine.tailnet_name = tailnet
+            .iter()
+            .find(|pc| pc.is_self)
+            .map(|pc| pc.name.clone());
+        pc_status::sync(&config, mine, tailnet)
     })
     .await
     .map_err(|error| error.to_string())
+}
+
+/// PC にラベルを付ける（空で外す）。共有 repo の labels.json に書き、全 PC で同じラベルが出る
+#[tauri::command]
+pub async fn pc_status_set_label(
+    pc: String,
+    label: String,
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    tokio::task::spawn_blocking(move || {
+        let config = pc_status::load_config(&crate::config::get_app_config_dir());
+        pc_status::set_label(&config, &pc, &label)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }

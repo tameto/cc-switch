@@ -25,6 +25,18 @@ export interface PcStatus {
   appVersion: string;
   currentAccount?: string | null;
   accounts: AccountUsage[];
+  /** この PC の Tailscale の名前（DNS 名の先頭） */
+  tailnetName?: string | null;
+}
+
+/** Tailscale に見える 1 台（アカウントは分からない） */
+export interface TailnetPc {
+  name: string;
+  displayName: string;
+  os?: string | null;
+  online: boolean;
+  isSelf: boolean;
+  lastSeen?: string | null;
 }
 
 export interface PcStatusBoard {
@@ -33,10 +45,19 @@ export interface PcStatusBoard {
   pcs: PcStatus[];
   published: boolean;
   error?: string | null;
+  /** Tailscale に見える PC。Tailscale が無い時は空 */
+  tailnet?: TailnetPc[];
+  /** PC の名前 → 人が付けたラベル（全 PC で共有） */
+  labels?: Record<string, string>;
 }
+
+export const PC_STATUS_QUERY_KEY = ["blueish", "pc-status"] as const;
 
 export const pcStatusApi = {
   sync: (): Promise<PcStatusBoard> => invoke("pc_status_sync"),
+  /** 空のラベルで外す。全 PC の共有に書く */
+  setLabel: (pc: string, label: string): Promise<Record<string, string>> =>
+    invoke("pc_status_set_label", { pc, label }),
 };
 
 /** 書き出しが止まっているとみなす時間（各 PC は変化が無くても 30 分ごとに書く） */
@@ -180,37 +201,124 @@ export function buildAccountRows(
 
 export interface PcRow {
   pc: string;
+  /** ラベルを付ける時の名前（Tailscale の名前があればそれ、無ければ PC 名） */
+  labelKey: string;
+  /** 人が付けたラベル */
+  label: string | null;
+  /** Tailscale の機器名（PC 名と違う時に添える） */
+  displayName: string | null;
   isThisPc: boolean;
-  updatedAt: number;
+  /** Tailscale で見たオンラインかどうか。Tailscale に無い PC は null */
+  online: boolean | null;
+  /** Tailscale には居るが、アプリの書き出しが無い（アカウント不明） */
+  noApp: boolean;
+  updatedAt: number | null;
   stale: boolean;
-  appVersion: string;
+  appVersion: string | null;
   currentAccount: string | null;
   currentLabel: string | null;
   current: AccountUsage | null;
   accountCount: number;
 }
 
-export function buildPcRows(board: PcStatusBoard, now = Date.now()): PcRow[] {
+function sameName(a: string | null | undefined, b: string | null | undefined) {
+  return Boolean(a && b && a.trim().toLowerCase() === b.trim().toLowerCase());
+}
+
+/** PC のラベル。PC 名か、その PC の Tailscale の名前に付いたもの */
+export function labelFor(board: PcStatusBoard, pc: string): string | null {
+  const labels = board.labels ?? {};
+  if (labels[pc]) return labels[pc];
+  const tailnetName = board.pcs.find((status) => status.pc === pc)?.tailnetName;
+  return (tailnetName && labels[tailnetName]) || null;
+}
+
+/** 画面に出す PC の名前（ラベルがあればラベル） */
+export function pcDisplay(board: PcStatusBoard, pc: string): string {
+  return labelFor(board, pc) ?? pc;
+}
+
+/** そのアカウントを今使っている PC の表示名（カードのラベル用） */
+export function pcsUsingAccount(
+  board: PcStatusBoard | undefined,
+  accountId: string | null | undefined,
+): { pc: string; display: string; isThisPc: boolean }[] {
+  if (!board || !accountId) return [];
   return board.pcs
-    .map((pc) => {
-      const current =
-        pc.accounts.find((account) => account.id === pc.currentAccount) ?? null;
-      return {
-        pc: pc.pc,
-        isThisPc: pc.pc === board.thisPc,
-        updatedAt: pc.updatedAt,
-        stale: now - pc.updatedAt > STALE_AFTER_MS,
-        appVersion: pc.appVersion,
-        currentAccount: pc.currentAccount ?? null,
-        currentLabel: pc.currentAccount
-          ? accountLabel(pc.currentAccount, current?.email)
-          : null,
-        current,
-        accountCount: pc.accounts.length,
-      };
-    })
+    .filter((status) => status.currentAccount === accountId)
+    .map((status) => ({
+      pc: status.pc,
+      display: pcDisplay(board, status.pc),
+      isThisPc: status.pc === board.thisPc,
+    }))
     .sort(
       (a, b) =>
-        Number(b.isThisPc) - Number(a.isThisPc) || a.pc.localeCompare(b.pc),
+        Number(b.isThisPc) - Number(a.isThisPc) ||
+        a.display.localeCompare(b.display),
     );
+}
+
+/**
+ * PC ごとの行。アプリの書き出し（アカウントが分かる）と Tailscale の一覧（台数とオンライン）を
+ * 突き合わせる。Tailscale の名前か PC 名が同じなら同じ PC とみなす。
+ */
+export function buildPcRows(board: PcStatusBoard, now = Date.now()): PcRow[] {
+  const tailnet = board.tailnet ?? [];
+  const matched = new Set<string>();
+  const rows: PcRow[] = board.pcs.map((pc) => {
+    const node =
+      tailnet.find((t) => sameName(t.name, pc.tailnetName)) ??
+      tailnet.find(
+        (t) => sameName(t.name, pc.pc) || sameName(t.displayName, pc.pc),
+      );
+    if (node) matched.add(node.name);
+    const labels = board.labels ?? {};
+    const labelKey = node?.name ?? pc.pc;
+    const current =
+      pc.accounts.find((account) => account.id === pc.currentAccount) ?? null;
+    return {
+      pc: pc.pc,
+      labelKey,
+      label: labels[labelKey] ?? labels[pc.pc] ?? null,
+      displayName:
+        node && !sameName(node.displayName, pc.pc) ? node.displayName : null,
+      isThisPc: pc.pc === board.thisPc,
+      online: node ? node.online : null,
+      noApp: false,
+      updatedAt: pc.updatedAt,
+      stale: now - pc.updatedAt > STALE_AFTER_MS,
+      appVersion: pc.appVersion,
+      currentAccount: pc.currentAccount ?? null,
+      currentLabel: pc.currentAccount
+        ? accountLabel(pc.currentAccount, current?.email)
+        : null,
+      current,
+      accountCount: pc.accounts.length,
+    };
+  });
+  for (const node of tailnet) {
+    if (matched.has(node.name)) continue;
+    rows.push({
+      pc: node.name,
+      labelKey: node.name,
+      label: board.labels?.[node.name] ?? null,
+      displayName: node.displayName,
+      isThisPc: node.isSelf,
+      online: node.online,
+      noApp: true,
+      updatedAt: null,
+      stale: false,
+      appVersion: null,
+      currentAccount: null,
+      currentLabel: null,
+      current: null,
+      accountCount: 0,
+    });
+  }
+  return rows.sort(
+    (a, b) =>
+      Number(b.isThisPc) - Number(a.isThisPc) ||
+      Number(a.noApp) - Number(b.noApp) ||
+      a.pc.localeCompare(b.pc),
+  );
 }

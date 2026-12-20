@@ -2033,6 +2033,7 @@ pub fn run() {
             commands::get_claude_default_plan,
             commands::get_claude_login_switch,
             commands::pc_status_sync,
+            commands::pc_status_set_label,
             commands::kimi_oauth_status,
             commands::dsh_account_status,
             commands::dsh_account_sign_out,

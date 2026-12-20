@@ -9,6 +9,7 @@
 //! - 置き場は `~/.cc-switch/blueish.json` の `statusRepo`（既定 [`DEFAULT_STATUS_REPO`]）の
 //!   `pcs/<PC 名>.json`。PC 名は `pcName` → `~/.claude/blueish-pc` → コンピュータ名の順。
 
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -69,6 +70,24 @@ pub struct PcStatus {
     /// 今この PC の Claude Code がログインしているアカウントの key
     pub current_account: Option<String>,
     pub accounts: Vec<AccountUsage>,
+    /// この PC の Tailscale の名前（DNS 名の先頭、例 `mac-studio`）。Tailscale の一覧と突き合わせる
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailnet_name: Option<String>,
+}
+
+/// Tailscale に見える 1 台。アカウントは分からない（台数とオンラインかどうかだけ）
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TailnetPc {
+    /// DNS 名の先頭（例 `macbook-sub-note1`）
+    pub name: String,
+    /// Tailscale の機器名（例 `MacBook Pro (3)`）
+    pub display_name: String,
+    pub os: Option<String>,
+    pub online: bool,
+    pub is_self: bool,
+    /// オフラインの時、最後に見えた時刻（ISO 8601）
+    pub last_seen: Option<String>,
 }
 
 /// 画面に返す全 PC の状況
@@ -82,6 +101,10 @@ pub struct PcStatusBoard {
     pub published: bool,
     /// gh が無い・ログインしていない等。この時も自分の PC の分は `pcs` に入れて返す
     pub error: Option<String>,
+    /// Tailscale に見える PC（Tailscale が無い・止まっている時は空）
+    pub tailnet: Vec<TailnetPc>,
+    /// PC の名前 → 人が付けたラベル（共有 repo の `labels.json`。どの PC からでも直せる）
+    pub labels: BTreeMap<String, String>,
 }
 
 /// 集めるもとになる、この PC の 1 アカウント
@@ -236,6 +259,7 @@ pub fn collect(
         app_version: env!("CARGO_PKG_VERSION").to_string(),
         current_account,
         accounts: list,
+        tailnet_name: None,
     }
 }
 
@@ -244,6 +268,7 @@ fn significant(status: &PcStatus) -> Value {
     json!({
         "pc": status.pc,
         "current": status.current_account,
+        "tailnet": status.tailnet_name,
         "accounts": status.accounts.iter().map(|a| json!([
             a.id,
             a.email,
@@ -299,14 +324,14 @@ pub fn gh_path() -> Option<PathBuf> {
     (out.status.success() && !found.is_empty()).then(|| PathBuf::from(found))
 }
 
-struct GhOutput {
+struct CliOutput {
     ok: bool,
     stdout: Vec<u8>,
     stderr: String,
 }
 
-fn run_gh(gh: &Path, args: &[&str], stdin: Option<&[u8]>) -> Result<GhOutput, String> {
-    let mut cmd = Command::new(gh);
+fn run_cli(tool: &Path, args: &[&str], stdin: Option<&[u8]>) -> Result<CliOutput, String> {
+    let mut cmd = Command::new(tool);
     cmd.args(args)
         .env("GH_PROMPT_DISABLED", "1")
         .env("NO_COLOR", "1")
@@ -320,7 +345,7 @@ fn run_gh(gh: &Path, args: &[&str], stdin: Option<&[u8]>) -> Result<GhOutput, St
         .stderr(Stdio::piped());
     let mut child = cmd
         .spawn()
-        .map_err(|error| format!("gh を起動できません: {error}"))?;
+        .map_err(|error| format!("{} を起動できません: {error}", tool.display()))?;
     if let (Some(data), Some(mut input)) = (stdin, child.stdin.take()) {
         input
             .write_all(data)
@@ -349,12 +374,12 @@ fn run_gh(gh: &Path, args: &[&str], stdin: Option<&[u8]>) -> Result<GhOutput, St
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return Err("gh が時間内に終わりませんでした".to_string());
+                return Err(format!("{} が時間内に終わりませんでした", tool.display()));
             }
             Err(error) => return Err(error.to_string()),
         }
     };
-    Ok(GhOutput {
+    Ok(CliOutput {
         ok: status.success(),
         stdout: out_reader.join().unwrap_or_default(),
         stderr: String::from_utf8_lossy(&err_reader.join().unwrap_or_default())
@@ -370,11 +395,16 @@ fn split_repo(repo: &str) -> Result<(&str, &str), String> {
 }
 
 /// 全 PC の JSON を 1 回の GraphQL で読む。返りは (状況, file 名, blob の sha)。
-fn fetch_all(gh: &Path, repo: &str) -> Result<Vec<(PcStatus, String, String)>, String> {
+struct Remote {
+    pcs: Vec<(PcStatus, String, String)>,
+    labels: BTreeMap<String, String>,
+}
+
+fn fetch_all(gh: &Path, repo: &str) -> Result<Remote, String> {
     let (owner, name) = split_repo(repo)?;
-    let query = "query($owner:String!,$name:String!,$expr:String!){repository(owner:$owner,name:$name){object(expression:$expr){... on Tree{entries{name oid object{... on Blob{text}}}}}}}";
+    let query = "query($owner:String!,$name:String!,$expr:String!,$labels:String!){repository(owner:$owner,name:$name){pcs:object(expression:$expr){... on Tree{entries{name oid object{... on Blob{text}}}}} labels:object(expression:$labels){... on Blob{text}}}}";
     let expr = format!("HEAD:{STATUS_DIR}");
-    let out = run_gh(
+    let out = run_cli(
         gh,
         &[
             "api",
@@ -387,6 +417,8 @@ fn fetch_all(gh: &Path, repo: &str) -> Result<Vec<(PcStatus, String, String)>, S
             &format!("name={name}"),
             "-f",
             &format!("expr={expr}"),
+            "-f",
+            &format!("labels=HEAD:{LABELS_FILE}"),
         ],
         None,
     )?;
@@ -399,7 +431,7 @@ fn fetch_all(gh: &Path, repo: &str) -> Result<Vec<(PcStatus, String, String)>, S
         return Err(format!("{repo} が見つからないか、読む権限がありません"));
     }
     let entries = body
-        .pointer("/data/repository/object/entries")
+        .pointer("/data/repository/pcs/entries")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default(); // pcs/ がまだ無い
@@ -420,11 +452,158 @@ fn fetch_all(gh: &Path, repo: &str) -> Result<Vec<(PcStatus, String, String)>, S
             Err(error) => log::warn!("[PcStatus] {file} を読めません: {error}"),
         }
     }
-    Ok(list)
+    let labels = body
+        .pointer("/data/repository/labels/text")
+        .and_then(Value::as_str)
+        .map(parse_labels)
+        .unwrap_or_default();
+    Ok(Remote { pcs: list, labels })
+}
+
+// ── PC のラベル ───────────────────────────────────────────────
+
+const LABELS_FILE: &str = "labels.json";
+const LABEL_MAX_CHARS: usize = 40;
+
+fn parse_labels(text: &str) -> BTreeMap<String, String> {
+    serde_json::from_str::<BTreeMap<String, String>>(text)
+        .map(|map| {
+            map.into_iter()
+                .filter_map(|(pc, label)| Some((pc, clean_label(&label).ok()??)))
+                .collect()
+        })
+        .unwrap_or_else(|error| {
+            log::warn!("[PcStatus] {LABELS_FILE} を読めません: {error}");
+            BTreeMap::new()
+        })
+}
+
+/// 前後の空白を除き、改行等の制御文字を拒む。空なら None（ラベルを外す）
+pub fn clean_label(label: &str) -> Result<Option<String>, String> {
+    let label = label.trim();
+    if label.chars().any(char::is_control) {
+        return Err("ラベルに改行やタブは使えません".to_string());
+    }
+    if label.chars().count() > LABEL_MAX_CHARS {
+        return Err(format!("ラベルは {LABEL_MAX_CHARS} 文字までです"));
+    }
+    Ok((!label.is_empty()).then(|| label.to_string()))
+}
+
+/// ラベルを付ける・直す・外す（空なら外す）
+pub fn apply_label(
+    labels: &mut BTreeMap<String, String>,
+    pc: &str,
+    label: &str,
+) -> Result<(), String> {
+    let pc = pc.trim();
+    if pc.is_empty() || pc.chars().count() > 64 || pc.chars().any(char::is_control) {
+        return Err("PC の名前が正しくありません".to_string());
+    }
+    match clean_label(label)? {
+        Some(label) => labels.insert(pc.to_string(), label),
+        None => labels.remove(pc),
+    };
+    Ok(())
+}
+
+/// 共有 repo の labels.json を今の中身と sha で読む（まだ無ければ空と None）
+fn read_labels(
+    gh: &Path,
+    repo: &str,
+) -> Result<(BTreeMap<String, String>, Option<String>), String> {
+    let out = run_cli(
+        gh,
+        &["api", &format!("repos/{repo}/contents/{LABELS_FILE}")],
+        None,
+    )?;
+    if !out.ok {
+        if out.stderr.contains("404") || out.stderr.contains("Not Found") {
+            return Ok((BTreeMap::new(), None));
+        }
+        return Err(gh_error("ラベルの読み込み", &out.stderr));
+    }
+    let body: Value = serde_json::from_slice(&out.stdout)
+        .map_err(|error| format!("gh の返りを読めません: {error}"))?;
+    let sha = body.get("sha").and_then(Value::as_str).map(str::to_string);
+    let encoded: String = body
+        .get("content")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .split_whitespace()
+        .collect();
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .map_err(|error| format!("{LABELS_FILE} を読めません: {error}"))?;
+    Ok((parse_labels(&String::from_utf8_lossy(&bytes)), sha))
+}
+
+/// PC にラベルを付けて共有 repo へ書く。ほかの PC と同時に書いた時は読み直して 1 回だけやり直す
+pub fn set_label(
+    config: &LocalConfig,
+    pc: &str,
+    label: &str,
+) -> Result<BTreeMap<String, String>, String> {
+    // 書く前に形を確かめる（gh を呼ぶ前に誤りを返す）
+    apply_label(&mut BTreeMap::new(), pc, label)?;
+    let repo = status_repo(config);
+    let gh = gh_path().ok_or_else(|| {
+        "gh が見つかりません。brew install gh と gh auth login を行ってください".to_string()
+    })?;
+    let mut last_error = String::new();
+    for _ in 0..2 {
+        let (mut labels, sha) = read_labels(&gh, &repo)?;
+        apply_label(&mut labels, pc, label)?;
+        let content = serde_json::to_vec_pretty(&labels).map_err(|error| error.to_string())?;
+        let out = put_file(
+            &gh,
+            &repo,
+            LABELS_FILE,
+            &content,
+            &format!("label: {}", pc.trim()),
+            sha,
+        )?;
+        if out.ok {
+            return Ok(labels);
+        }
+        last_error = out.stderr;
+    }
+    Err(gh_error("ラベルの書き込み", &last_error))
+}
+
+fn put_file(
+    gh: &Path,
+    repo: &str,
+    path: &str,
+    content: &[u8],
+    message: &str,
+    sha: Option<String>,
+) -> Result<CliOutput, String> {
+    let mut body = json!({
+        "message": message,
+        "content": base64::engine::general_purpose::STANDARD.encode(content),
+    });
+    if let Some(sha) = sha {
+        body["sha"] = Value::String(sha);
+    }
+    let body = serde_json::to_vec(&body).map_err(|error| error.to_string())?;
+    run_cli(
+        gh,
+        &[
+            "api",
+            "-X",
+            "PUT",
+            &format!("repos/{repo}/contents/{path}"),
+            "--input",
+            "-",
+            "--silent",
+        ],
+        Some(&body),
+    )
 }
 
 fn current_sha(gh: &Path, repo: &str, file: &str) -> Option<String> {
-    let out = run_gh(
+    let out = run_cli(
         gh,
         &[
             "api",
@@ -449,26 +628,13 @@ fn publish(
     let content = serde_json::to_vec_pretty(status).map_err(|error| error.to_string())?;
     let mut sha = sha;
     for attempt in 0..2 {
-        let mut body = json!({
-            "message": format!("status: {}", status.pc),
-            "content": base64::engine::general_purpose::STANDARD.encode(&content),
-        });
-        if let Some(sha) = &sha {
-            body["sha"] = Value::String(sha.clone());
-        }
-        let body = serde_json::to_vec(&body).map_err(|error| error.to_string())?;
-        let out = run_gh(
+        let out = put_file(
             gh,
-            &[
-                "api",
-                "-X",
-                "PUT",
-                &format!("repos/{repo}/contents/{STATUS_DIR}/{file}"),
-                "--input",
-                "-",
-                "--silent",
-            ],
-            Some(&body),
+            repo,
+            &format!("{STATUS_DIR}/{file}"),
+            &content,
+            &format!("status: {}", status.pc),
+            sha.clone(),
         )?;
         if out.ok {
             return Ok(());
@@ -494,35 +660,110 @@ fn gh_error(what: &str, stderr: &str) -> String {
     }
 }
 
+// ── Tailscale ───────────────────────────────────────────────
+
+pub fn tailscale_path() -> Option<PathBuf> {
+    [
+        "/usr/local/bin/tailscale",
+        "/opt/homebrew/bin/tailscale",
+        "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+        "/usr/bin/tailscale",
+    ]
+    .into_iter()
+    .map(PathBuf::from)
+    .find(|path| path.is_file())
+}
+
+/// `tailscale status --json` → 自分と相手の一覧。DNS 名の先頭を名前にする
+pub fn parse_tailscale_status(body: &Value) -> Vec<TailnetPc> {
+    fn one(node: &Value, is_self: bool) -> Option<TailnetPc> {
+        let dns = node.get("DNSName").and_then(Value::as_str).unwrap_or("");
+        let host = node.get("HostName").and_then(Value::as_str).unwrap_or("");
+        let name = dns.split('.').next().filter(|label| !label.is_empty())?;
+        let last_seen = node
+            .get("LastSeen")
+            .and_then(Value::as_str)
+            .filter(|at| !at.starts_with("0001-"))
+            .map(str::to_string);
+        Some(TailnetPc {
+            name: name.to_ascii_lowercase(),
+            display_name: if host.is_empty() {
+                name.to_string()
+            } else {
+                host.to_string()
+            },
+            os: node
+                .get("OS")
+                .and_then(Value::as_str)
+                .filter(|os| !os.is_empty())
+                .map(str::to_string),
+            online: is_self || node.get("Online").and_then(Value::as_bool).unwrap_or(false),
+            is_self,
+            last_seen,
+        })
+    }
+    let mut list: Vec<TailnetPc> = Vec::new();
+    if let Some(me) = body.get("Self").and_then(|node| one(node, true)) {
+        list.push(me);
+    }
+    if let Some(peers) = body.get("Peer").and_then(Value::as_object) {
+        list.extend(peers.values().filter_map(|node| one(node, false)));
+    }
+    list.sort_by(|a, b| b.is_self.cmp(&a.is_self).then_with(|| a.name.cmp(&b.name)));
+    list
+}
+
+/// この PC の Tailscale から PC の一覧を読む（ほかの PC へは何も送らない）。使えなければ空
+pub fn tailnet_pcs() -> Vec<TailnetPc> {
+    let Some(tailscale) = tailscale_path() else {
+        return Vec::new();
+    };
+    match run_cli(&tailscale, &["status", "--json"], None) {
+        Ok(out) if out.ok => serde_json::from_slice::<Value>(&out.stdout)
+            .map(|body| parse_tailscale_status(&body))
+            .unwrap_or_default(),
+        Ok(out) => {
+            log::info!("[PcStatus] tailscale status が失敗: {}", out.stderr);
+            Vec::new()
+        }
+        Err(error) => {
+            log::info!("[PcStatus] tailscale を読めません: {error}");
+            Vec::new()
+        }
+    }
+}
+
 /// 読んで、要れば自分の分を書き、全 PC 分を返す。ブロックする（spawn_blocking から呼ぶ）。
-pub fn sync(config: &LocalConfig, mine: PcStatus) -> PcStatusBoard {
+pub fn sync(config: &LocalConfig, mine: PcStatus, tailnet: Vec<TailnetPc>) -> PcStatusBoard {
     let repo = status_repo(config);
     let this_pc = mine.pc.clone();
     let file = file_name_for(&this_pc);
-    let board = |pcs: Vec<PcStatus>, published: bool, error: Option<String>| PcStatusBoard {
+    let mut board = PcStatusBoard {
         this_pc: this_pc.clone(),
         repo: repo.clone(),
-        pcs,
-        published,
-        error,
+        pcs: Vec::new(),
+        published: false,
+        error: None,
+        tailnet,
+        labels: BTreeMap::new(),
     };
     let Some(gh) = gh_path() else {
-        return board(
-            vec![mine],
-            false,
-            Some(
-                "gh が見つかりません。brew install gh と gh auth login を行ってください"
-                    .to_string(),
-            ),
+        board.pcs = vec![mine];
+        board.error = Some(
+            "gh が見つかりません。brew install gh と gh auth login を行ってください".to_string(),
         );
+        return board;
     };
     let remote = match fetch_all(&gh, &repo) {
         Ok(remote) => remote,
-        Err(error) => return board(vec![mine], false, Some(error)),
+        Err(error) => {
+            board.pcs = vec![mine];
+            board.error = Some(error);
+            return board;
+        }
     };
-    let previous = remote.iter().find(|(_, name, _)| *name == file);
-    let mut published = false;
-    let mut error = None;
+    board.labels = remote.labels;
+    let previous = remote.pcs.iter().find(|(_, name, _)| *name == file);
     if config.publish != Some(false) && needs_publish(previous.map(|(status, _, _)| status), &mine)
     {
         match publish(
@@ -532,18 +773,20 @@ pub fn sync(config: &LocalConfig, mine: PcStatus) -> PcStatusBoard {
             &mine,
             previous.map(|(_, _, sha)| sha.clone()),
         ) {
-            Ok(()) => published = true,
-            Err(e) => error = Some(e),
+            Ok(()) => board.published = true,
+            Err(e) => board.error = Some(e),
         }
     }
     let mut pcs: Vec<PcStatus> = remote
+        .pcs
         .into_iter()
         .filter(|(_, name, _)| *name != file)
         .map(|(status, _, _)| status)
         .collect();
     pcs.push(mine);
     pcs.sort_by(|a, b| a.pc.cmp(&b.pc));
-    board(pcs, published, error)
+    board.pcs = pcs;
+    board
 }
 
 #[cfg(test)]
@@ -688,6 +931,70 @@ mod tests {
         let none = usage_body(100.0, "2026-12-26T13:00:00+00:00");
         let status = collect("pc", None, vec![account("a", None, Some((none, 1)))], 1);
         assert_eq!(status.accounts[0].reset_credits, None);
+    }
+
+    #[test]
+    fn tailscale_status_lists_self_first_with_online_flags() {
+        let body = json!({
+            "Self": {"HostName": "Mac Studio", "DNSName": "mac-studio.tail0000.ts.net.", "OS": "macOS", "Online": true},
+            "Peer": {
+                "k1": {"HostName": "MacBook Pro (3)", "DNSName": "macbook-sub-note1.tail0000.ts.net.", "OS": "macOS", "Online": false, "LastSeen": "2026-12-20T10:00:00Z"},
+                "k2": {"HostName": "MacBook Air", "DNSName": "MacBook-Sub-Note4.tail0000.ts.net.", "OS": "macOS", "Online": true, "LastSeen": "0001-01-01T00:00:00Z"},
+                "k3": {"HostName": "no-dns", "DNSName": "", "Online": true},
+            },
+        });
+        let list = parse_tailscale_status(&body);
+        assert_eq!(
+            list.iter()
+                .map(|pc| (pc.name.as_str(), pc.online, pc.is_self))
+                .collect::<Vec<_>>(),
+            vec![
+                ("mac-studio", true, true),
+                ("macbook-sub-note1", false, false),
+                ("macbook-sub-note4", true, false),
+            ]
+        );
+        assert_eq!(list[1].display_name, "MacBook Pro (3)");
+        assert_eq!(list[1].last_seen.as_deref(), Some("2026-12-20T10:00:00Z"));
+        assert_eq!(list[2].last_seen, None);
+    }
+
+    #[test]
+    fn older_status_files_without_tailnet_name_still_parse() {
+        let text = r#"{"pc":"old","updatedAt":1,"appVersion":"4.0.59","currentAccount":null,"accounts":[]}"#;
+        let status: PcStatus = serde_json::from_str(text).unwrap();
+        assert_eq!(status.tailnet_name, None);
+    }
+
+    #[test]
+    fn labels_are_set_changed_and_removed() {
+        let mut labels = BTreeMap::new();
+        apply_label(&mut labels, "mac-studio", "  本社の Mac Studio ").unwrap();
+        assert_eq!(
+            labels.get("mac-studio").map(String::as_str),
+            Some("本社の Mac Studio")
+        );
+        apply_label(&mut labels, "mac-studio", "メイン").unwrap();
+        assert_eq!(labels.get("mac-studio").map(String::as_str), Some("メイン"));
+        apply_label(&mut labels, "mac-studio", "   ").unwrap();
+        assert!(labels.is_empty());
+    }
+
+    #[test]
+    fn bad_labels_are_refused() {
+        let mut labels = BTreeMap::new();
+        assert!(apply_label(&mut labels, "pc", "1行目\n2行目").is_err());
+        assert!(apply_label(&mut labels, "pc", &"あ".repeat(41)).is_err());
+        assert!(apply_label(&mut labels, "pc", &"あ".repeat(40)).is_ok());
+        assert!(apply_label(&mut labels, " ", "名前").is_err());
+    }
+
+    #[test]
+    fn broken_or_bad_label_entries_are_skipped_on_read() {
+        assert!(parse_labels("not json").is_empty());
+        let labels = parse_labels(r#"{"a":"メイン","b":"  ","c":"x\ny"}"#);
+        assert_eq!(labels.len(), 1);
+        assert_eq!(labels.get("a").map(String::as_str), Some("メイン"));
     }
 
     #[test]

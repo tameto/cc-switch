@@ -11,6 +11,9 @@
 | proc-macro を strip しない（macOS 27 でビルドが落ちるため） | `src-tauri/Cargo.toml` の `[profile.release.build-override]` |
 | 「PC とアカウント」の一覧（どの PC がどのアカウントを使っているか・今使えるアカウント・週の再開の曜日と時刻・リセット券） | `src/blueish/PcStatusPanel.tsx`、`src/blueish/pcStatus.ts`、`src/blueish/time.ts` |
 | カードの再開の欄を残り時間（「3d01h」）から曜日と時刻（「金 22:00」）に。残り時間はホバーへ | `src/components/quota/QuotaLines.tsx` の `ResetSlot`、`src/components/settings/auth/AccountQuota.tsx`、`src/index.css`（欄の幅） |
+| Tailscale の PC の一覧と突き合わせる（アプリの無い PC・オフラインの PC も行に出す） | `src-tauri/src/services/pc_status.rs` の `tailnet_pcs`、`src/blueish/pcStatus.ts` の `buildPcRows` |
+| PC にラベルを付ける（一覧の鉛筆。全 PC で共有）。アカウントのカードに、そのアカウントを使っている PC のラベルを出す | `src/blueish/PcStatusPanel.tsx` の `PcNameCell`、`src/blueish/AccountPcChips.tsx`、`src/components/providers/ProviderCard.tsx`、`pc_status.rs` の `set_label` |
+| ほかの PC への入れ方の台本 | `scripts/blueish/install.sh` |
 | 各 PC の状況を非公開 repo へ書き出し、全 PC 分を読む | `src-tauri/src/services/pc_status.rs`、`src-tauri/src/commands/pc_status.rs` |
 | Claude のリセット券を使用量の返りから読む（`resets_left_total` を持つ項目） | `src-tauri/src/services/subscription.rs` の `claude_reset_credits` |
 | 公式版と別のアプリにする（名前 `CC Switch BLUEISH`・識別子 `jp.blueish.ccswitch`・自動更新を止める） | `src-tauri/tauri.conf.json`、`src/lib/updater.ts` |
@@ -23,6 +26,8 @@
 - 書くもの: PC 名、使用中のアカウントの key とメール、各アカウントの週・5 時間枠の使用率と再開の時刻、リセット券の数、取得時刻、アプリの版。
 - 書かないもの: トークン・資格情報・手元の path。
 - GitHub へは各 PC でログイン済みの `gh` を使う（アプリはトークンを持たない）。`gh` が無い・ログインしていない時は、その旨を画面に出し、自分の PC の分だけ表示する。
+- PC のラベルは同じ repo の `labels.json`（PC 名 → ラベル）。一覧の鉛筆で付ける・直す・外す（空で保存）。どの PC で付けても全 PC に出る。40 文字まで・改行は不可。
+- Tailscale が入っていれば `tailscale status --json` を読み（ほかの PC へは何も送らない）、Tailscale に見える PC を全部行に出す。アプリの無い PC は「アプリ未導入（アカウント不明）」。アカウントは Tailscale からは分からない。
 - 使用率は新しく取りに行かない。各カードが取った値か Claude Code のキャッシュ（各アカウントの `.claude.json` の `cachedUsageUtilization`）を使う。全アカウントを取り直す時は画面の「全アカウントを取り直す」を押す。
 
 設定（任意）: `~/.cc-switch/blueish.json`
@@ -40,6 +45,32 @@
 - `publish: false` で書き出しを止める（読むだけ）。
 
 ## 各 PC への入れ方
+
+### ビルド済みのアプリを入れる（ふつうはこちら）
+
+Mac Studio でビルドしたアプリを、非公開 repo のリリースに zip で置いてある。各 PC で:
+
+```bash
+D=$(mktemp -d) && gh release download <tag> -R tameto/cc-switch-status -p install.sh -D "$D" && bash "$D/install.sh" <tag>
+```
+
+- 台本は zip の sha256 と署名を照らし、公式版の CC Switch を終了させ（消さない）、前の BLUEISH 版をごみ箱へ移してから入れる。
+- `~/.cc-switch/blueish.json` が無ければ共有先だけを書く。ほかの設定・アカウントの一覧・ログインは移さない（ログインのトークンは各 PC のキーチェーンにあり、写すと秘密を外へ出すうえ、同じトークンを 2 台で使うと更新の時に片方が切れる）。アカウントは各 PC でログインした分が出る。
+- 前提: Apple シリコンの Mac、`gh auth login` 済み（`tameto/cc-switch-status` を読み書きできるアカウント）。
+
+新しい版のリリースの作り方（Mac Studio）:
+
+```bash
+# ビルドの出力は実行ファイルだけが署名され、アプリ全体の署名が揃わない → 写しに ad-hoc の署名をかけ直してから zip にする
+ditto "src-tauri/target/aarch64-apple-darwin/release/bundle/macos/CC Switch BLUEISH.app" "CC Switch BLUEISH.app"
+codesign --force --deep -s - "CC Switch BLUEISH.app" && codesign --verify --deep --strict "CC Switch BLUEISH.app"
+ditto -c -k --keepParent "CC Switch BLUEISH.app" cc-switch-blueish-macos-arm64.zip
+shasum -a 256 cc-switch-blueish-macos-arm64.zip > cc-switch-blueish-macos-arm64.zip.sha256
+gh release create <tag> -R tameto/cc-switch-status --title <tag> --notes "<commit>" \
+  cc-switch-blueish-macos-arm64.zip cc-switch-blueish-macos-arm64.zip.sha256 scripts/blueish/install.sh
+```
+
+### ソースからビルドする
 
 前提: Xcode Command Line Tools、rustup、Node.js 22 と pnpm、`gh auth login` 済み（`tameto/cc-switch-status` を読み書きできるアカウント）。
 

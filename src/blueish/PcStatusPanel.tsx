@@ -5,16 +5,26 @@
  * - リセット券の残り（取れたアカウントだけ）
  */
 import { useEffect, useMemo, useState } from "react";
-import { useQuery } from "@tanstack/react-query";
-import { ChevronDown, ChevronUp, RefreshCw } from "lucide-react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  Check,
+  ChevronDown,
+  ChevronUp,
+  Pencil,
+  RefreshCw,
+  X,
+} from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { subscriptionApi } from "@/lib/api/subscription";
 import {
   buildAccountRows,
   buildPcRows,
+  PC_STATUS_QUERY_KEY,
+  pcDisplay,
   pcStatusApi,
   type AccountRow,
   type PcRow,
+  type PcStatusBoard,
 } from "./pcStatus";
 import {
   formatAgo,
@@ -24,7 +34,7 @@ import {
   isPast,
 } from "./time";
 
-export const PC_STATUS_QUERY_KEY = ["blueish", "pc-status"] as const;
+export { PC_STATUS_QUERY_KEY };
 
 function pct(value: number | null | undefined): string {
   return value == null ? "—" : `${Math.round(value)}%`;
@@ -108,7 +118,114 @@ function StateCell({ row, now }: { row: AccountRow; now: number }) {
   return <Chip tone="muted">不明</Chip>;
 }
 
-function PcTable({ rows, now }: { rows: PcRow[]; now: number }) {
+type SaveLabel = (pc: string, label: string) => Promise<void>;
+
+/** PC の名前の欄。ラベルがあれば大きく出し、鉛筆で付ける・直す・外す（空で保存） */
+function PcNameCell({ row, onSave }: { row: PcRow; onSave: SaveLabel }) {
+  const [editing, setEditing] = useState(false);
+  const [text, setText] = useState(row.label ?? "");
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const start = () => {
+    setText(row.label ?? "");
+    setError(null);
+    setEditing(true);
+  };
+  const save = async () => {
+    setSaving(true);
+    setError(null);
+    try {
+      await onSave(row.labelKey, text);
+      setEditing(false);
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  if (editing) {
+    return (
+      <div className="min-w-[180px]">
+        <div className="flex items-center gap-1">
+          <input
+            autoFocus
+            aria-label={`${row.pc} のラベル`}
+            className="h-7 w-40 rounded border border-border-strong bg-transparent px-2 text-sm text-fg-1 outline-none focus:border-fg-2"
+            value={text}
+            maxLength={40}
+            placeholder="例: 本社のメイン"
+            disabled={saving}
+            onChange={(event) => setText(event.target.value)}
+            onKeyDown={(event) => {
+              if (event.nativeEvent.isComposing) return;
+              if (event.key === "Enter") void save();
+              if (event.key === "Escape") setEditing(false);
+            }}
+          />
+          <Button
+            variant="neutral"
+            size="icon-compact"
+            title="保存"
+            disabled={saving}
+            onClick={() => void save()}
+          >
+            <Check className="h-4 w-4" />
+          </Button>
+          <Button
+            variant="neutral"
+            size="icon-compact"
+            title="やめる"
+            disabled={saving}
+            onClick={() => setEditing(false)}
+          >
+            <X className="h-4 w-4" />
+          </Button>
+        </div>
+        <div className="mt-0.5 text-xs text-fg-3">
+          空で保存するとラベルを外します。全 PC に同じラベルが出ます
+        </div>
+        {error && (
+          <div className="mt-0.5 text-xs text-danger-text">{error}</div>
+        )}
+      </div>
+    );
+  }
+
+  const sub = [row.label ? row.pc : null, row.displayName]
+    .filter(Boolean)
+    .join(" ・ ");
+  return (
+    <div className="group">
+      <div className="flex items-center gap-1.5 whitespace-nowrap font-medium text-fg-1">
+        {row.label ?? row.pc}
+        {row.isThisPc && <Chip tone="info">この PC</Chip>}
+        {row.online === false && <Chip tone="warn">オフライン</Chip>}
+        <button
+          type="button"
+          title={row.label ? "ラベルを直す" : "ラベルを付ける"}
+          aria-label={`${row.pc} のラベルを${row.label ? "直す" : "付ける"}`}
+          className="rounded p-0.5 text-fg-3 hover:bg-subtle hover:text-fg-1"
+          onClick={start}
+        >
+          <Pencil className="h-3.5 w-3.5" />
+        </button>
+      </div>
+      {sub && <div className="whitespace-nowrap text-xs text-fg-3">{sub}</div>}
+    </div>
+  );
+}
+
+function PcTable({
+  rows,
+  now,
+  onSaveLabel,
+}: {
+  rows: PcRow[];
+  now: number;
+  onSaveLabel: SaveLabel;
+}) {
   return (
     <table className="w-full text-sm">
       <thead>
@@ -124,27 +241,39 @@ function PcTable({ rows, now }: { rows: PcRow[]; now: number }) {
       <tbody>
         {rows.map((row) => {
           const weeklyPassed = isPast(row.current?.weeklyResetsAt, now);
+          const dash = <span className="text-fg-3">—</span>;
           return (
             <tr
               key={row.pc}
               className="border-b border-border last:border-0 align-top"
             >
               <td className="py-2 pr-3">
-                <div className="flex items-center gap-1.5 whitespace-nowrap font-medium text-fg-1">
-                  {row.pc}
-                  {row.isThisPc && <Chip tone="info">この PC</Chip>}
-                </div>
+                <PcNameCell row={row} onSave={onSaveLabel} />
               </td>
               <td className="py-2 pr-3 text-fg-1">
-                {row.currentLabel ?? (
-                  <span className="text-fg-3">ログインなし</span>
+                {row.noApp ? (
+                  <span className="text-fg-3">
+                    アプリ未導入（アカウント不明）
+                  </span>
+                ) : (
+                  (row.currentLabel ?? (
+                    <span className="text-fg-3">ログインなし</span>
+                  ))
                 )}
               </td>
               <td className="py-2 pr-3">
-                {weeklyPassed ? "0%" : pct(row.current?.weeklyPct)}
-                <Bar
-                  value={weeklyPassed ? 0 : (row.current?.weeklyPct ?? null)}
-                />
+                {row.noApp ? (
+                  dash
+                ) : (
+                  <>
+                    {weeklyPassed ? "0%" : pct(row.current?.weeklyPct)}
+                    <Bar
+                      value={
+                        weeklyPassed ? 0 : (row.current?.weeklyPct ?? null)
+                      }
+                    />
+                  </>
+                )}
               </td>
               <td className="py-2 pr-3">
                 <ResetCell
@@ -154,16 +283,16 @@ function PcTable({ rows, now }: { rows: PcRow[]; now: number }) {
                 />
               </td>
               <td className="py-2 pr-3">
-                {row.current?.resetCredits == null ? (
-                  <span className="text-fg-3">—</span>
-                ) : (
-                  `${row.current.resetCredits} 枚`
-                )}
+                {row.current?.resetCredits == null
+                  ? dash
+                  : `${row.current.resetCredits} 枚`}
               </td>
               <td className="py-2 whitespace-nowrap">
-                {row.stale ? (
+                {row.updatedAt == null ? (
+                  dash
+                ) : row.stale && row.online !== false ? (
                   <Chip tone="warn">
-                    {formatAgo(row.updatedAt, now)}（止まっているかも）
+                    {formatAgo(row.updatedAt, now)}（アプリが止まっているかも）
                   </Chip>
                 ) : (
                   <span className="text-fg-2">
@@ -179,7 +308,15 @@ function PcTable({ rows, now }: { rows: PcRow[]; now: number }) {
   );
 }
 
-function AccountTable({ rows, now }: { rows: AccountRow[]; now: number }) {
+function AccountTable({
+  rows,
+  now,
+  display,
+}: {
+  rows: AccountRow[];
+  now: number;
+  display: (pc: string) => string;
+}) {
   return (
     <table className="w-full text-sm">
       <thead>
@@ -204,7 +341,7 @@ function AccountTable({ rows, now }: { rows: AccountRow[]; now: number }) {
               <div className="font-medium text-fg-1">{row.label}</div>
               {row.reauthOn.length > 0 && (
                 <div className="text-xs text-warning-text">
-                  再ログインが必要: {row.reauthOn.join("、")}
+                  再ログインが必要: {row.reauthOn.map(display).join("、")}
                 </div>
               )}
             </td>
@@ -215,9 +352,9 @@ function AccountTable({ rows, now }: { rows: AccountRow[]; now: number }) {
               {row.usedBy.length > 0 ? (
                 <div className="flex flex-wrap gap-1">
                   {row.usedBy.map((pc) => (
-                    <Chip key={pc} tone="info">
-                      {pc}
-                    </Chip>
+                    <span key={pc} title={pc}>
+                      <Chip tone="info">{display(pc)}</Chip>
+                    </span>
                   ))}
                 </div>
               ) : (
@@ -276,6 +413,7 @@ export function PcStatusPanel() {
     return () => clearInterval(timer);
   }, []);
 
+  const queryClient = useQueryClient();
   const query = useQuery({
     queryKey: PC_STATUS_QUERY_KEY,
     queryFn: pcStatusApi.sync,
@@ -314,6 +452,15 @@ export function PcStatusPanel() {
   };
 
   const busy = query.isFetching || progress !== null;
+
+  /** ラベルを共有に書き、一覧とカードへすぐ反映する（同期し直さない） */
+  const saveLabel = async (pc: string, label: string) => {
+    const labels = await pcStatusApi.setLabel(pc, label);
+    queryClient.setQueryData<PcStatusBoard>(PC_STATUS_QUERY_KEY, (old) =>
+      old ? { ...old, labels } : old,
+    );
+  };
+  const display = (pc: string) => (board ? pcDisplay(board, pc) : pc);
 
   return (
     <section className="rounded-xl border border-border bg-surface p-4">
@@ -389,7 +536,7 @@ export function PcStatusPanel() {
                   PC ごと
                 </div>
                 <div className="overflow-x-auto">
-                  <PcTable rows={pcRows} now={now} />
+                  <PcTable rows={pcRows} now={now} onSaveLabel={saveLabel} />
                 </div>
               </div>
               <div>
@@ -397,11 +544,16 @@ export function PcStatusPanel() {
                   アカウントごと（使える順 → 早く復活する順）
                 </div>
                 <div className="overflow-x-auto">
-                  <AccountTable rows={accountRows} now={now} />
+                  <AccountTable
+                    rows={accountRows}
+                    now={now}
+                    display={display}
+                  />
                 </div>
               </div>
               <div className="text-xs text-fg-3">
-                この PC: {board.thisPc} ・ 共有先: {board.repo}（非公開）
+                この PC: {display(board.thisPc)} ・ 共有先: {board.repo}
+                （非公開）
                 {board.published ? " ・ この PC の状況を書き出しました" : ""}
                 。時刻はこの PC
                 の時間帯。リセット券は取得できたアカウントだけ数を表示します。

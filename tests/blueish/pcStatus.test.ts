@@ -2,6 +2,8 @@ import { describe, expect, it } from "vitest";
 import {
   buildAccountRows,
   buildPcRows,
+  labelFor,
+  pcsUsingAccount,
   type PcStatusBoard,
 } from "@/blueish/pcStatus";
 import { formatAgo, formatRemaining, formatWeekdayTime } from "@/blueish/time";
@@ -102,6 +104,66 @@ describe("buildPcRows", () => {
     expect(rows[0].currentLabel).toBe("a@example.com");
     expect(rows[0].stale).toBe(false);
     expect(rows[1].stale).toBe(true);
+  });
+});
+
+describe("Tailscale とラベル", () => {
+  it("Tailscale の一覧と突き合わせ、アプリの無い PC も行にする", () => {
+    const b: PcStatusBoard = {
+      ...board(),
+      tailnet: [
+        {
+          name: "mac-studio",
+          displayName: "Mac Studio",
+          online: true,
+          isSelf: true,
+        },
+        {
+          name: "macbook-sub-note1",
+          displayName: "MacBook Pro (3)",
+          online: false,
+          isSelf: false,
+        },
+      ],
+      labels: { "mac-studio": "本社のメイン", "macbook-sub-note1": "サブ1" },
+    };
+    b.pcs[0].tailnetName = "mac-studio";
+    const rows = buildPcRows(b, NOW);
+    const studio = rows.find((row) => row.pc === "mac-studio")!;
+    expect(studio.label).toBe("本社のメイン");
+    expect(studio.online).toBe(true);
+    expect(studio.noApp).toBe(false);
+    const sub = rows.find((row) => row.pc === "macbook-sub-note1")!;
+    expect(sub).toMatchObject({
+      noApp: true,
+      online: false,
+      label: "サブ1",
+      labelKey: "macbook-sub-note1",
+    });
+    expect(rows.indexOf(sub)).toBe(rows.length - 1);
+  });
+
+  it("カードに出す PC はラベルで、この PC を先に", () => {
+    const b: PcStatusBoard = {
+      ...board(),
+      labels: { "mac-studio": "本社のメイン" },
+    };
+    expect(labelFor(b, "mac-studio")).toBe("本社のメイン");
+    expect(labelFor(b, "unknown")).toBeNull();
+    expect(pcsUsingAccount(b, "a:1").map((pc) => pc.display)).toEqual([
+      "本社のメイン",
+    ]);
+    expect(pcsUsingAccount(b, "zzz")).toEqual([]);
+    expect(pcsUsingAccount(undefined, "a:1")).toEqual([]);
+  });
+
+  it("Tailscale の名前に付けたラベルは、アプリの PC 名が違っても引ける", () => {
+    const b: PcStatusBoard = {
+      ...board(),
+      labels: { "mac-studio-ts": "本社" },
+    };
+    b.pcs[0].tailnetName = "mac-studio-ts";
+    expect(labelFor(b, "mac-studio")).toBe("本社");
   });
 });
 

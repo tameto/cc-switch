@@ -35,6 +35,8 @@ export interface CheckOptions {
   channel?: UpdateChannel;
 }
 
+const BLUEISH_FORK = true;
+
 export async function getCurrentVersion(): Promise<string> {
   try {
     return await getVersion();
@@ -48,6 +50,10 @@ export async function checkForUpdate(
 ): Promise<
   { status: "up-to-date" } | { status: "available"; info: UpdateInfo }
 > {
+  // BLUEISH 版: 公式版の更新を入れると BLUEISH 版の変更が消えるので、自動更新は確かめない。
+  // 上流の取り込みは fork の upstream から行う。
+  if (BLUEISH_FORK) return { status: "up-to-date" };
+
   // 动态引入，避免在未安装插件时导致打包期问题
   const { check } = await import("@tauri-apps/plugin-updater");
 

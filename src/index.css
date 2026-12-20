@@ -425,7 +425,7 @@
   --w-sidebar-rail-item: 36px;
   --w-quota-text: 136px;
   --w-quota-pace: 56px;
-  --w-quota-reset: 52px;
+  --w-quota-reset: 68px; /* BLUEISH 版: 「金 22:00」が入る幅（上流 52px） */
 }
 
 html[data-density="comfortable"] {
@@ -452,7 +452,7 @@ html[data-density="comfortable"] {
   --h-card: 68px;
   --w-quota-text: 148px;
   --w-quota-pace: 60px;
-  --w-quota-reset: 56px;
+  --w-quota-reset: 74px; /* BLUEISH 版（上流 56px） */
   --card-py: 14px;
   --w-sidebar-rail-item: 40px;
 }
@@ -697,7 +697,7 @@ input[type="password"]::-ms-clear {
   --auth-quota-label-max: 112px;
   --auth-quota-bar: 72px;
   --auth-quota-value: 72px;
-  --auth-quota-reset: 54px;
+  --auth-quota-reset: 68px; /* BLUEISH 版（上流 54px） */
   --auth-quota-gap: 8px;
   --auth-quota-col-min: calc(
     var(--auth-quota-label-min) + var(--auth-quota-bar) +
@@ -719,7 +719,7 @@ input[type="password"]::-ms-clear {
 /* 舒适密度下 --fs-caption 从 12px 升到 13px：数值最小宽度与倒计时格按比例放宽 */
 html[data-density="comfortable"] .auth-quota-col {
   --auth-quota-value: 80px;
-  --auth-quota-reset: 60px;
+  --auth-quota-reset: 74px; /* BLUEISH 版（上流 60px） */
 }
 
 .auth-account-quota:empty {

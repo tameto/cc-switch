@@ -1,0 +1,128 @@
+import { describe, expect, it } from "vitest";
+import {
+  buildAccountRows,
+  buildPcRows,
+  type PcStatusBoard,
+} from "@/blueish/pcStatus";
+import { formatAgo, formatRemaining, formatWeekdayTime } from "@/blueish/time";
+
+const NOW = Date.parse("2026-12-20T12:00:00+09:00");
+
+function board(): PcStatusBoard {
+  return {
+    thisPc: "mac-studio",
+    repo: "owner/status",
+    published: false,
+    pcs: [
+      {
+        pc: "mac-studio",
+        updatedAt: NOW - 60_000,
+        appVersion: "4.0.59",
+        currentAccount: "a:1",
+        accounts: [
+          {
+            id: "a:1",
+            email: "a@example.com",
+            weeklyPct: 39,
+            weeklyResetsAt: "2026-12-26T13:00:00+00:00",
+            sessionPct: 0,
+            requiresReauth: false,
+            queriedAt: NOW - 60_000,
+          },
+          {
+            id: "b:1",
+            email: "b@example.com",
+            weeklyPct: 100,
+            weeklyResetsAt: "2026-12-24T01:00:00+00:00",
+            requiresReauth: false,
+            queriedAt: NOW - 3_600_000,
+            resetCredits: 2,
+          },
+          {
+            id: "c:1",
+            email: "c@example.com",
+            weeklyPct: 100,
+            // 過ぎている → 復活済み
+            weeklyResetsAt: "2026-12-19T01:00:00+00:00",
+            requiresReauth: false,
+            queriedAt: NOW - 86_400_000,
+          },
+        ],
+      },
+      {
+        pc: "macbook",
+        updatedAt: NOW - 3 * 3_600_000,
+        appVersion: "4.0.59",
+        currentAccount: "b:1",
+        accounts: [
+          {
+            id: "b:1",
+            email: "b@example.com",
+            weeklyPct: 100,
+            weeklyResetsAt: "2026-12-24T01:00:00+00:00",
+            requiresReauth: true,
+            queriedAt: NOW - 7_200_000, // mac-studio の方が新しい
+          },
+          { id: "d:1", email: null, requiresReauth: false },
+        ],
+      },
+    ],
+  };
+}
+
+describe("buildAccountRows", () => {
+  it("使える → 上限（早く戻る順）→ 不明の順に並べ、PC をまとめる", () => {
+    const rows = buildAccountRows(board(), NOW);
+    expect(rows.map((r) => [r.id, r.state])).toEqual([
+      ["c:1", "available"],
+      ["a:1", "available"],
+      ["b:1", "limited"],
+      ["d:1", "unknown"],
+    ]);
+    const b = rows.find((r) => r.id === "b:1")!;
+    expect(b.usedBy).toEqual(["macbook"]);
+    expect(b.registeredOn).toEqual(["mac-studio", "macbook"]);
+    expect(b.reauthOn).toEqual(["macbook"]);
+    expect(b.source).toBe("mac-studio");
+    expect(b.resetCredits).toBe(2);
+    expect(b.availableAt).toBe("2026-12-24T01:00:00+00:00");
+    const c = rows.find((r) => r.id === "c:1")!;
+    expect(c.weeklyPct).toBe(0);
+    expect(c.weeklyResetPassed).toBe(true);
+    expect(rows.find((r) => r.id === "d:1")!.label).toBe("Claude (d:1)");
+    expect(rows.find((r) => r.id === "a:1")!.resetCredits).toBeNull();
+  });
+});
+
+describe("buildPcRows", () => {
+  it("この PC を先頭にし、止まっている PC に印を付ける", () => {
+    const rows = buildPcRows(board(), NOW);
+    expect(rows.map((r) => r.pc)).toEqual(["mac-studio", "macbook"]);
+    expect(rows[0].isThisPc).toBe(true);
+    expect(rows[0].currentLabel).toBe("a@example.com");
+    expect(rows[0].stale).toBe(false);
+    expect(rows[1].stale).toBe(true);
+  });
+});
+
+describe("time", () => {
+  it("曜日と時刻・残り・経過を日本語で書く", () => {
+    // 2026-12-26 13:00 UTC は土曜 22:00 JST。試験は TZ に依らないよう曜日の形だけ見る
+    expect(formatWeekdayTime("2026-12-26T13:00:00+00:00")).toMatch(
+      /^\d{1,2}\/\d{1,2}\([日月火水木金土]\) \d{2}:\d{2}$/,
+    );
+    expect(formatWeekdayTime("bad")).toBeNull();
+    expect(
+      formatRemaining(
+        new Date(NOW + (2 * 1440 + 3 * 60 + 5) * 60_000).toISOString(),
+        NOW,
+      ),
+    ).toBe("あと 2日3時間");
+    expect(
+      formatRemaining(new Date(NOW + 65 * 60_000).toISOString(), NOW),
+    ).toBe("あと 1時間5分");
+    expect(formatRemaining(new Date(NOW - 1).toISOString(), NOW)).toBeNull();
+    expect(formatAgo(NOW - 5 * 60_000, NOW)).toBe("5分前");
+    expect(formatAgo(NOW - 3 * 86_400_000, NOW)).toBe("3日前");
+  });
+});

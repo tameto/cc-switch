@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "CC Switch",
+  "productName": "CC Switch BLUEISH",
   "version": "4.0.59",
-  "identifier": "com.ccswitch.desktop",
+  "identifier": "jp.blueish.ccswitch",
   "build": {
     "frontendDist": "../dist",
     "devUrl": "http://localhost:3000",
@@ -38,7 +38,7 @@
   "bundle": {
     "active": true,
     "targets": "all",
-    "createUpdaterArtifacts": true,
+    "createUpdaterArtifacts": false,
     "publisher": "CC Switch",
     "homepage": "https://ccswitch.io",
     "copyright": "Copyright (c) 2025 Jason Young",
@@ -64,7 +64,7 @@
   "plugins": {
     "deep-link": {
       "desktop": {
-        "schemes": ["ccswitch"]
+        "schemes": ["ccswitch-blueish"]
       }
     },
     "updater": {

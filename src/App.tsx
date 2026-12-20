@@ -139,6 +139,7 @@ import { invalidatePiProviderCaches, usePiCurrentState } from "@/lib/query/pi";
 import { refreshAdditiveLiveState } from "@/lib/query/additiveLiveState";
 import OpenClawHealthBanner from "@/components/openclaw/OpenClawHealthBanner";
 import { DEFAULT_VISIBLE_APPS, orderAppIds } from "@/config/appConfig";
+import { claudeOnlyVisibleApps } from "@/blueish/claudeOnly";
 import { qoderEdition, qoderToolId } from "@/config/qoder";
 import { EditProviderHost } from "@/components/providers/EditProviderHost";
 import { preloadOnIdle } from "@/lib/preloadOnIdle";
@@ -311,12 +312,10 @@ function App() {
   // Windows 一律去掉系统标题栏，用页头里的应用内窗口按钮；Linux 由设置决定
   const useAppWindowControls =
     isWindows() || (isLinux() && (settingsData?.useAppWindowControls ?? false));
+  // BLUEISH 版: Claude Code 専用（設定の「表示するアプリ」に関係なく Claude だけ）
   const visibleApps = useMemo<VisibleApps>(
-    () => ({
-      ...DEFAULT_VISIBLE_APPS,
-      ...settingsData?.visibleApps,
-    }),
-    [settingsData?.visibleApps],
+    () => claudeOnlyVisibleApps(DEFAULT_VISIBLE_APPS),
+    [],
   );
 
   const getFirstVisibleApp = (): AppId => {

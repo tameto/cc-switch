@@ -38,6 +38,13 @@ const windowMocks = vi.hoisted(() => ({
   onScaleChanged: vi.fn(),
 }));
 
+// BLUEISH 版: 上流の他アプリの画面の試験を残すため、Claude 専用の絞りと「PC とアカウント」を外して流す
+// （Claude 専用の絞りは tests/blueish/claudeOnly.test.ts で確かめる）
+vi.mock("@/blueish/claudeOnly", () => ({
+  claudeOnlyVisibleApps: <T,>(all: T) => all,
+}));
+vi.mock("@/blueish/PcStatusPanel", () => ({ PcStatusPanel: () => null }));
+
 vi.mock("@/lib/platform", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/platform")>()),
   isLinux: windowMocks.isLinux,

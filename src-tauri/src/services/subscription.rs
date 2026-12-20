@@ -545,7 +545,7 @@ async fn query_claude_quota(access_token: &str) -> Result<SubscriptionQuota, Str
 }
 
 /// 兼容旧顶层窗口与新版模型专属周限额，保持查询、缓存和 UI 共用 QuotaTier。
-fn parse_claude_quota(body: &serde_json::Value) -> SubscriptionQuota {
+pub(crate) fn parse_claude_quota(body: &serde_json::Value) -> SubscriptionQuota {
     // 解析已知的 tier 窗口
     let mut tiers = Vec::new();
     for &tier_name in KNOWN_TIERS {
@@ -662,12 +662,53 @@ fn parse_claude_quota(body: &serde_json::Value) -> SubscriptionQuota {
         success: true,
         tiers,
         extra_usage,
-        reset_credits: None,
+        reset_credits: claude_reset_credits(body),
         credits_balance: None,
         plan_name: None,
         error: None,
         queried_at: Some(now_millis()),
     }
+}
+
+/// BLUEISH 版: Claude のリセット券（claude.ai の利用量の画面に出る「リセット」の残り）。
+/// 返りのどこに入るかは決まった名前が無いので、`resets_left_total`（残り）を持つ object を探す。
+/// 見つからなければ None（0 枚とは区別する）。期限（`valid_until` / `expires_at`）があれば添える。
+fn claude_reset_credits(body: &serde_json::Value) -> Option<ResetCredits> {
+    fn find(
+        value: &serde_json::Value,
+        depth: usize,
+    ) -> Option<&serde_json::Map<String, serde_json::Value>> {
+        if depth > 4 {
+            return None;
+        }
+        match value {
+            serde_json::Value::Object(map) => {
+                if map
+                    .get("resets_left_total")
+                    .is_some_and(serde_json::Value::is_number)
+                {
+                    return Some(map);
+                }
+                map.values().find_map(|child| find(child, depth + 1))
+            }
+            serde_json::Value::Array(items) => {
+                items.iter().find_map(|child| find(child, depth + 1))
+            }
+            _ => None,
+        }
+    }
+    let found = find(body, 0)?;
+    let left = found.get("resets_left_total")?.as_f64()?;
+    if !left.is_finite() || left < 0.0 {
+        return None;
+    }
+    let expiry = ["valid_until", "expires_at"]
+        .iter()
+        .find_map(|key| found.get(*key).and_then(serde_json::Value::as_str))
+        .map(str::to_string);
+    Some(ResetCredits {
+        expires_at: vec![expiry; left as usize],
+    })
 }
 
 // ── Codex 凭据读取 ──────────────────────────────────────

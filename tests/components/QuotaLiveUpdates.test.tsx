@@ -558,13 +558,14 @@ describe("Live resetCreditsLine and tierBreakdown updates", () => {
     );
 
     renderWithI18n(<QuotaLines lines={[line]} queriedAt={null} />);
-    expect(screen.getByText("0m")).toBeInTheDocument();
+    // BLUEISH 版: 残り時間はカードの読み上げ用の文（「0m后重置（金 22:00）」）に入る
+    expect(screen.getByText(/^0m后重置（/)).toBeInTheDocument();
     expect(vi.getTimerCount()).toBe(1);
 
     act(() => {
       vi.advanceTimersByTime(60_000);
     });
-    expect(screen.queryByText("0m")).not.toBeInTheDocument();
+    expect(screen.queryByText(/^0m后重置（/)).not.toBeInTheDocument();
     expect(vi.getTimerCount()).toBe(0);
   });
 
@@ -615,14 +616,14 @@ describe("Live resetCreditsLine and tierBreakdown updates", () => {
     act(() => {
       vi.advanceTimersByTime(15_000);
     });
-    expect(screen.getByText("1h00m")).toBeInTheDocument();
+    expect(screen.getByText(/^1h00m后重置（/)).toBeInTheDocument();
     expect(within(dialog).getByText("1h00m后重置")).toBeInTheDocument();
 
     // At +60s, both card and popover tick down to 59m together.
     act(() => {
       vi.advanceTimersByTime(30_000);
     });
-    expect(screen.getByText("59m")).toBeInTheDocument();
+    expect(screen.getByText(/^59m后重置（/)).toBeInTheDocument();
     expect(within(dialog).getByText("59m后重置")).toBeInTheDocument();
     expect(setIntervalSpy).toHaveBeenCalledTimes(1);
   });

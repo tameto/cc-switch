@@ -5,6 +5,7 @@ import {
   type MouseEvent,
   type ReactNode,
 } from "react";
+import { formatCardReset } from "@/blueish/time";
 import { Check, Clock, RefreshCw, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { cn } from "@/lib/utils";
@@ -172,6 +173,18 @@ function rowCountdown(row: QuotaLine[], now: number) {
   return countdownStr(earliest, now);
 }
 
+/** BLUEISH 版: 一行里最早到点的那次重置的时刻（ResetSlot に曜日と時刻で出す） */
+function rowResetAt(row: QuotaLine[], now: number) {
+  let earliest: string | null = null;
+  for (const line of row) {
+    if (!countdownStr(line.resetsAt, now)) continue;
+    if (!earliest || Date.parse(line.resetsAt!) < Date.parse(earliest)) {
+      earliest = line.resetsAt!;
+    }
+  }
+  return earliest;
+}
+
 /** 一列里各单档行徽标的状态（去重、按行序）；不显示节奏时为空 */
 function columnPaceStatuses(
   rows: QuotaLine[][],
@@ -196,27 +209,35 @@ function columnPaceStatuses(
  */
 export function ResetSlot({
   countdown,
+  resetsAt,
   className = "ms-1.5",
 }: {
   countdown: string | null;
+  /** BLUEISH 版: 渡すと「金 22:00」のように何曜日の何時に戻るかを出し、残り時間はホバーに回す */
+  resetsAt?: string | null;
   className?: string;
 }) {
   const { t } = useTranslation();
+  const at = countdown ? formatCardReset(resetsAt) : null;
+  const remaining = countdown
+    ? t("subscription.resetsIn", { time: countdown })
+    : undefined;
   return (
     <span
       className={cn(
         "inline-flex w-[var(--w-quota-reset,52px)] shrink-0 items-center gap-0.5 text-fg-3",
         className,
       )}
+      title={at ? remaining : undefined}
     >
       {countdown && (
         <>
           <Clock aria-hidden className="h-2.5 w-2.5 shrink-0" strokeWidth={2} />
           <span className="sr-only">
-            {t("subscription.resetsIn", { time: countdown })}
+            {at ? `${remaining}（${at}）` : remaining}
           </span>
-          <span aria-hidden className="font-mono">
-            {countdown}
+          <span aria-hidden className={at ? "whitespace-nowrap" : "font-mono"}>
+            {at ?? countdown}
           </span>
         </>
       )}
@@ -400,7 +421,12 @@ export function QuotaLines({
         quotaLinePace(row[0], { now, queriedAt }) !== null,
     );
   const resetSlot = (row: QuotaLine[]) =>
-    showReset ? <ResetSlot countdown={rowCountdown(row, now)} /> : null;
+    showReset ? (
+      <ResetSlot
+        countdown={rowCountdown(row, now)}
+        resetsAt={rowResetAt(row, now)}
+      />
+    ) : null;
   // 这一列各行徽标的状态：徽标格按其中最宽的那个定宽，没有徽标的行也留同宽空位，百分比竖着对齐
   const paceStatuses = columnPaceStatuses(rows, showQuotaPace, now, queriedAt);
 

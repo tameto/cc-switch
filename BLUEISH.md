@@ -1,0 +1,70 @@
+# CC Switch BLUEISH 版
+
+[farion1231/cc-switch](https://github.com/farion1231/cc-switch) の fork。Claude Code 専用にして、複数の PC と複数の Claude アカウントの状況を 1 画面で見られるようにしたもの。
+
+## 上流からの変更
+
+| 変更 | 場所 |
+| --- | --- |
+| Claude Code 専用（ほかのアプリの画面・トレイを出さない） | `src/blueish/claudeOnly.ts`、`src/App.tsx`、`src-tauri/src/tray.rs` |
+| 試験の合わせ（App・モード切り替えの試験は Claude 専用の絞りと一覧を外して流す・日本語の直書きの検査から `src/blueish/` を外す・カードの残り時間は読み上げ用の文で確かめる） | `tests/integration/App.test.tsx`、`tests/components/SwitchModePanel.test.tsx`、`tests/config/localeParity.test.ts`、`tests/components/Quota*.test.tsx`、`tests/components/SubscriptionQuotaFooter.test.tsx`、`tests/msw/handlers.ts` |
+| proc-macro を strip しない（macOS 27 でビルドが落ちるため） | `src-tauri/Cargo.toml` の `[profile.release.build-override]` |
+| 「PC とアカウント」の一覧（どの PC がどのアカウントを使っているか・今使えるアカウント・週の再開の曜日と時刻・リセット券） | `src/blueish/PcStatusPanel.tsx`、`src/blueish/pcStatus.ts`、`src/blueish/time.ts` |
+| カードの再開の欄を残り時間（「3d01h」）から曜日と時刻（「金 22:00」）に。残り時間はホバーへ | `src/components/quota/QuotaLines.tsx` の `ResetSlot`、`src/components/settings/auth/AccountQuota.tsx`、`src/index.css`（欄の幅） |
+| 各 PC の状況を非公開 repo へ書き出し、全 PC 分を読む | `src-tauri/src/services/pc_status.rs`、`src-tauri/src/commands/pc_status.rs` |
+| Claude のリセット券を使用量の返りから読む（`resets_left_total` を持つ項目） | `src-tauri/src/services/subscription.rs` の `claude_reset_credits` |
+| 公式版と別のアプリにする（名前 `CC Switch BLUEISH`・識別子 `jp.blueish.ccswitch`・自動更新を止める） | `src-tauri/tauri.conf.json`、`src/lib/updater.ts` |
+
+データの置き場（`~/.cc-switch`）は公式版と同じなので、公式版で登録したアカウントをそのまま使える。**公式版と同時に起動しない**（同じデータを 2 つのアプリが書くため）。
+
+## PC の間の共有
+
+- 各 PC のアプリが、5 分ごと（画面を開いている間）に自分の状況を作り、変化があった時か 30 分ごとに非公開 repo の `pcs/<PC 名>.json` へ書く。
+- 書くもの: PC 名、使用中のアカウントの key とメール、各アカウントの週・5 時間枠の使用率と再開の時刻、リセット券の数、取得時刻、アプリの版。
+- 書かないもの: トークン・資格情報・手元の path。
+- GitHub へは各 PC でログイン済みの `gh` を使う（アプリはトークンを持たない）。`gh` が無い・ログインしていない時は、その旨を画面に出し、自分の PC の分だけ表示する。
+- 使用率は新しく取りに行かない。各カードが取った値か Claude Code のキャッシュ（各アカウントの `.claude.json` の `cachedUsageUtilization`）を使う。全アカウントを取り直す時は画面の「全アカウントを取り直す」を押す。
+
+設定（任意）: `~/.cc-switch/blueish.json`
+
+```json
+{
+  "statusRepo": "tameto/cc-switch-status",
+  "pcName": "mac-studio",
+  "publish": true
+}
+```
+
+- `statusRepo` の既定は `tameto/cc-switch-status`（非公開）。
+- `pcName` の既定は `~/.claude/blueish-pc` の中身、無ければ macOS のコンピュータ名。
+- `publish: false` で書き出しを止める（読むだけ）。
+
+## 各 PC への入れ方
+
+前提: Xcode Command Line Tools、rustup、Node.js 22 と pnpm、`gh auth login` 済み（`tameto/cc-switch-status` を読み書きできるアカウント）。
+
+```bash
+git clone https://github.com/tameto/cc-switch.git
+cd cc-switch
+git switch blueish/claude-code
+rustup toolchain install 1.95-aarch64-apple-darwin --profile minimal   # Apple シリコンの Mac
+pnpm install --frozen-lockfile
+# 上流の CI と同じく --target を付ける。proc-macro を strip しない設定は Cargo.toml の build-override に入れてある
+RUSTUP_TOOLCHAIN=1.95-aarch64-apple-darwin pnpm tauri build --target aarch64-apple-darwin --bundles app
+# できたもの: src-tauri/target/aarch64-apple-darwin/release/bundle/macos/CC Switch BLUEISH.app
+```
+
+公式版を終了してから、できた `.app` を `/Applications` へ置いて起動する。公式版は brew の自動更新を止める（`brew uninstall --cask cc-switch` か、ログイン時の起動を外す）。
+
+## 上流の取り込み
+
+```bash
+git fetch upstream --tags
+git rebase <新しい上流の tag>   # 例: v4.0.60
+```
+
+変更は `src/blueish/`・`src-tauri/src/services/pc_status.rs`・`src-tauri/src/commands/pc_status.rs` にまとめ、上流のファイルへの手入れは小さく保つ。
+
+## 未確認
+
+- Claude のリセット券の数が `/api/oauth/usage` の返りのどこに入るかは、券を持つアカウントで確かめていない。`resets_left_total` を持つ項目が無いアカウントは「—」（取れていない）と表示し、0 枚とは区別する。

@@ -46,6 +46,8 @@ fn shown_tray_apps(settings: &crate::settings::AppSettings) -> Vec<AppType> {
     let visible_apps = settings.visible_apps.clone().unwrap_or_default();
     AppType::ordered(settings.app_order.as_deref())
         .into_iter()
+        // BLUEISH 版: Claude Code 専用
+        .filter(|app| matches!(app, AppType::Claude))
         .filter(|app| TRAY_APPS.contains(app) && visible_apps.is_visible(app))
         .collect()
 }

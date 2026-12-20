@@ -259,6 +259,32 @@ export function pcsUsingAccount(
 }
 
 /**
+ * アカウントを探す。その PC の分を先に、無ければほかの PC の分のうち一番新しく取ったものを使う
+ * （アプリにアカウントを登録していない PC でも、ほかの PC の登録から名前と使用率が引ける）
+ */
+function findAccount(
+  board: PcStatusBoard,
+  id: string | null | undefined,
+  pc: string,
+): AccountUsage | null {
+  if (!id) return null;
+  const own = board.pcs
+    .find((status) => status.pc === pc)
+    ?.accounts.find((account) => account.id === id);
+  if (own) return own;
+  let best: AccountUsage | null = null;
+  for (const status of board.pcs) {
+    for (const account of status.accounts) {
+      if (account.id !== id) continue;
+      if (!best || (account.queriedAt ?? 0) > (best.queriedAt ?? 0)) {
+        best = account;
+      }
+    }
+  }
+  return best;
+}
+
+/**
  * PC ごとの行。アプリの書き出し（アカウントが分かる）と Tailscale の一覧（台数とオンライン）を
  * 突き合わせる。Tailscale の名前か PC 名が同じなら同じ PC とみなす。
  */
@@ -274,8 +300,7 @@ export function buildPcRows(board: PcStatusBoard, now = Date.now()): PcRow[] {
     if (node) matched.add(node.name);
     const labels = board.labels ?? {};
     const labelKey = node?.name ?? pc.pc;
-    const current =
-      pc.accounts.find((account) => account.id === pc.currentAccount) ?? null;
+    const current = findAccount(board, pc.currentAccount, pc.pc);
     return {
       pc: pc.pc,
       labelKey,

@@ -157,6 +157,25 @@ describe("Tailscale とラベル", () => {
     expect(pcsUsingAccount(undefined, "a:1")).toEqual([]);
   });
 
+  it("アカウントを登録していない PC も、ほかの PC の登録から使用中のアカウントを引く", () => {
+    const b: PcStatusBoard = {
+      ...board(),
+      pcs: [
+        ...board().pcs,
+        {
+          pc: "note",
+          updatedAt: NOW - 60_000,
+          appVersion: "4.0.59",
+          currentAccount: "b:1",
+          accounts: [],
+        },
+      ],
+    };
+    const note = buildPcRows(b, NOW).find((row) => row.pc === "note")!;
+    expect(note.current?.email).toBe("b@example.com");
+    expect(note.currentLabel).toBe("b@example.com");
+  });
+
   it("Tailscale の名前に付けたラベルは、アプリの PC 名が違っても引ける", () => {
     const b: PcStatusBoard = {
       ...board(),

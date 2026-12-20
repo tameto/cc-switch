@@ -660,6 +660,42 @@ fn gh_error(what: &str, stderr: &str) -> String {
     }
 }
 
+/// この PC の Claude Code が今ログインしているアカウントが、アプリに登録されていない時の分。
+/// `~/.claude.json` の `oauthAccount`（メール・プラン）と `cachedUsageUtilization` から作る。
+/// トークンは読まない（`.claude.json` にトークンは無い）。
+pub fn current_login_account(global_config: &Path, id: &str) -> Option<LocalAccount> {
+    let doc: Value = serde_json::from_slice(&std::fs::read(global_config).ok()?).ok()?;
+    let oauth = doc.get("oauthAccount")?;
+    let account_uuid = id.split_once(':').map_or(id, |(uuid, _)| uuid);
+    if oauth.get("accountUuid").and_then(Value::as_str) != Some(account_uuid) {
+        return None;
+    }
+    let text = |key: &str| {
+        oauth
+            .get(key)
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    };
+    let cached_usage = doc
+        .get("cachedUsageUtilization")
+        .filter(|cached| cached.get("accountUuid").and_then(Value::as_str) == Some(account_uuid))
+        .and_then(|cached| {
+            let at = cached.get("fetchedAtMs")?;
+            let at = at.as_i64().or_else(|| at.as_f64().map(|v| v as i64))?;
+            let utilization = cached.get("utilization").filter(|v| v.is_object())?.clone();
+            Some((utilization, at))
+        });
+    Some(LocalAccount {
+        id: id.to_string(),
+        email: text("emailAddress"),
+        plan: text("planDisplayName"),
+        requires_reauth: false,
+        live_quota: None,
+        cached_usage,
+    })
+}
+
 // ── Tailscale ───────────────────────────────────────────────
 
 pub fn tailscale_path() -> Option<PathBuf> {
@@ -995,6 +1031,27 @@ mod tests {
         let labels = parse_labels(r#"{"a":"メイン","b":"  ","c":"x\ny"}"#);
         assert_eq!(labels.len(), 1);
         assert_eq!(labels.get("a").map(String::as_str), Some("メイン"));
+    }
+
+    #[test]
+    fn current_login_is_read_from_claude_json_when_not_registered() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".claude.json");
+        std::fs::write(
+            &path,
+            serde_json::to_vec(&json!({
+                "oauthAccount": {"accountUuid": "u1", "emailAddress": "me@example.com", "planDisplayName": "Ultra"},
+                "cachedUsageUtilization": {"accountUuid": "u1", "fetchedAtMs": 1000, "utilization": {"seven_day": {"utilization": 42.0, "resets_at": "2026-12-26T13:00:00+00:00"}}},
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let account = current_login_account(&path, "u1:org1").unwrap();
+        assert_eq!(account.email.as_deref(), Some("me@example.com"));
+        assert_eq!(account.plan.as_deref(), Some("Ultra"));
+        assert_eq!(account.cached_usage.as_ref().map(|(_, at)| *at), Some(1000));
+        // 別のアカウントの id なら作らない
+        assert!(current_login_account(&path, "u2:org1").is_none());
     }
 
     #[test]

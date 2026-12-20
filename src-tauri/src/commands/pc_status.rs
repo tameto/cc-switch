@@ -27,8 +27,9 @@ pub async fn pc_status_sync(
     tokio::task::spawn_blocking(move || {
         let config = pc_status::load_config(&crate::config::get_app_config_dir());
         let pc = pc_status::pc_name(&config);
-        let current = snapshot::default_owner(&snapshot::store::Slot::default_slot());
-        let locals = accounts
+        let default_slot = snapshot::store::Slot::default_slot();
+        let current = snapshot::default_owner(&default_slot);
+        let mut locals: Vec<LocalAccount> = accounts
             .into_iter()
             .zip(live_quotas)
             .map(|(account, live_quota)| {
@@ -50,6 +51,17 @@ pub async fn pc_status_sync(
                 }
             })
             .collect();
+        // 今ログインしているアカウントがアプリに登録されていなければ、~/.claude.json から足す
+        // （アプリにアカウントを登録していない PC でも、どのアカウントを使っているかと使用率が出る）
+        if let Some(id) = current.as_deref() {
+            if !locals.iter().any(|account| account.id == id) {
+                if let Some(account) =
+                    pc_status::current_login_account(&default_slot.global_config(), id)
+                {
+                    locals.push(account);
+                }
+            }
+        }
         let now_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()

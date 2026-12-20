@@ -286,6 +286,30 @@ fn minute_of(at: &str) -> String {
     at.chars().take(16).collect()
 }
 
+/// 新しく使用率が取れていないアカウントは、前に書き出した値を取得の時刻ごと引き継ぐ。
+/// アプリを起動し直すと、起動中に取った値が消え、カードが取り直すまで空になるため。
+/// 再開の時刻を過ぎた値は画面の側で 0% として扱う。
+pub fn carry_over(previous: &PcStatus, next: &mut PcStatus) {
+    for account in &mut next.accounts {
+        if account.queried_at.is_some() {
+            continue;
+        }
+        let Some(old) = previous
+            .accounts
+            .iter()
+            .find(|old| old.id == account.id && old.queried_at.is_some())
+        else {
+            continue;
+        };
+        account.weekly_pct = old.weekly_pct;
+        account.weekly_resets_at = old.weekly_resets_at.clone();
+        account.session_pct = old.session_pct;
+        account.session_resets_at = old.session_resets_at.clone();
+        account.reset_credits = account.reset_credits.or(old.reset_credits);
+        account.queried_at = old.queried_at;
+    }
+}
+
 pub fn needs_publish(previous: Option<&PcStatus>, next: &PcStatus) -> bool {
     match previous {
         None => true,
@@ -770,7 +794,7 @@ pub fn tailnet_pcs() -> Vec<TailnetPc> {
 }
 
 /// 読んで、要れば自分の分を書き、全 PC 分を返す。ブロックする（spawn_blocking から呼ぶ）。
-pub fn sync(config: &LocalConfig, mine: PcStatus, tailnet: Vec<TailnetPc>) -> PcStatusBoard {
+pub fn sync(config: &LocalConfig, mut mine: PcStatus, tailnet: Vec<TailnetPc>) -> PcStatusBoard {
     let repo = status_repo(config);
     let this_pc = mine.pc.clone();
     let file = file_name_for(&this_pc);
@@ -800,6 +824,9 @@ pub fn sync(config: &LocalConfig, mine: PcStatus, tailnet: Vec<TailnetPc>) -> Pc
     };
     board.labels = remote.labels;
     let previous = remote.pcs.iter().find(|(_, name, _)| *name == file);
+    if let Some((old, _, _)) = previous {
+        carry_over(old, &mut mine);
+    }
     if config.publish != Some(false) && needs_publish(previous.map(|(status, _, _)| status), &mine)
     {
         match publish(
@@ -1052,6 +1079,59 @@ mod tests {
         assert_eq!(account.cached_usage.as_ref().map(|(_, at)| *at), Some(1000));
         // 別のアカウントの id なら作らない
         assert!(current_login_account(&path, "u2:org1").is_none());
+    }
+
+    #[test]
+    fn missing_usage_is_carried_over_from_the_previous_publish() {
+        let mut old = collect("pc", None, vec![], 1);
+        old.accounts = vec![
+            AccountUsage {
+                id: "a".into(),
+                email: Some("a@example.com".into()),
+                plan: None,
+                weekly_pct: Some(39.0),
+                weekly_resets_at: Some("2026-12-26T13:00:00+00:00".into()),
+                session_pct: Some(5.0),
+                session_resets_at: None,
+                reset_credits: Some(2),
+                requires_reauth: false,
+                queried_at: Some(100),
+            },
+            AccountUsage {
+                id: "b".into(),
+                email: None,
+                plan: None,
+                weekly_pct: Some(10.0),
+                weekly_resets_at: None,
+                session_pct: None,
+                session_resets_at: None,
+                reset_credits: None,
+                requires_reauth: false,
+                queried_at: Some(100),
+            },
+        ];
+        let mut next = old.clone();
+        // a は今回取れていない（起動し直した）、b は新しく取れた
+        for account in &mut next.accounts {
+            if account.id == "a" {
+                account.weekly_pct = None;
+                account.weekly_resets_at = None;
+                account.session_pct = None;
+                account.reset_credits = None;
+                account.queried_at = None;
+            } else {
+                account.weekly_pct = Some(20.0);
+                account.queried_at = Some(200);
+            }
+        }
+        carry_over(&old, &mut next);
+        let a = next.accounts.iter().find(|x| x.id == "a").unwrap();
+        assert_eq!(
+            (a.weekly_pct, a.queried_at, a.reset_credits),
+            (Some(39.0), Some(100), Some(2))
+        );
+        let b = next.accounts.iter().find(|x| x.id == "b").unwrap();
+        assert_eq!((b.weekly_pct, b.queried_at), (Some(20.0), Some(200)));
     }
 
     #[test]

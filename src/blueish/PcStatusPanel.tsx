@@ -22,7 +22,13 @@ import {
   pickSwitchTarget,
   shouldSuggestSwitch,
 } from "./switchTarget";
-import { SwitchCell, SwitchSuggestion, type SwitchTo } from "./AccountSwitch";
+import {
+  SwitchCell,
+  SwitchSuggestion,
+  type LoginFor,
+  type SwitchTo,
+} from "./AccountSwitch";
+import { LoginToUseBar, useLoginToUse, type LoginTarget } from "./LoginToUse";
 import {
   buildAccountRows,
   buildPcRows,
@@ -113,7 +119,7 @@ function StateCell({ row, now }: { row: AccountRow; now: number }) {
     const at = formatWeekdayFirst(row.availableAt);
     return (
       <div className="leading-tight">
-        <Chip tone="ng">上限</Chip>
+        <Chip tone="ng">{row.nearlyLimited ? "ほぼ上限" : "上限"}</Chip>
         {at && !isPast(row.availableAt, now) && (
           <div className="mt-0.5 whitespace-nowrap text-xs text-fg-2">
             {at} に復活
@@ -322,6 +328,8 @@ interface Switching {
   registered: Set<string>;
   switching: string | null;
   onSwitch: SwitchTo;
+  onLogin: LoginFor;
+  loginBusy: boolean;
 }
 
 function AccountTable({
@@ -376,6 +384,8 @@ function AccountTable({
                   registered={switching.registered.has(row.id)}
                   switching={switching.switching}
                   onSwitch={switching.onSwitch}
+                  onLogin={switching.onLogin}
+                  loginBusy={switching.loginBusy}
                   display={display}
                 />
               </td>
@@ -520,6 +530,23 @@ export function PcStatusPanel({ switcher }: PcStatusPanelProps = {}) {
       await query.refetch();
     }
   };
+  // 未登録のアカウント: ブラウザでログインして登録し、カードができたらそのカードへ切り替える
+  const [waitingCard, setWaitingCard] = useState<LoginTarget | null>(null);
+  const login = useLoginToUse((target) => {
+    if (target.use) setWaitingCard(target);
+    else void query.refetch();
+  });
+  const loginFor: LoginFor = (row, use) =>
+    login.start({ id: row.id, label: row.label, use });
+  useEffect(() => {
+    if (!waitingCard || !byAccount?.has(waitingCard.id)) return;
+    const id = waitingCard.id;
+    setWaitingCard(null);
+    void switchTo(id);
+    // switchTo は描くたびに作り直すので依存に入れない（カードができた時に 1 回だけ呼ぶ）
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [waitingCard, byAccount]);
+
   const thisPcStatus = board?.pcs.find((pc) => pc.pc === board.thisPc);
   const currentAccount = thisPcStatus?.currentAccount ?? null;
   const currentRow =
@@ -532,13 +559,22 @@ export function PcStatusPanel({ switcher }: PcStatusPanelProps = {}) {
           registered: new Set(byAccount.keys()),
           switching: switchingId,
           onSwitch: switchTo,
+          onLogin: loginFor,
+          loginBusy: login.busy || waitingCard !== null,
         }
       : null;
+  // 勧めるのは切り替えるだけで済むアカウントを先に。無ければログインして使うアカウント
   const suggestion =
     switching && shouldSuggestSwitch(currentRow)
-      ? pickSwitchTarget(accountRows, switching.thisPc, currentAccount, (id) =>
+      ? (pickSwitchTarget(accountRows, switching.thisPc, currentAccount, (id) =>
           switching.registered.has(id),
-        )
+        ) ??
+        pickSwitchTarget(
+          accountRows,
+          switching.thisPc,
+          currentAccount,
+          () => true,
+        ))
       : null;
 
   return (
@@ -610,8 +646,17 @@ export function PcStatusPanel({ switcher }: PcStatusPanelProps = {}) {
           )}
           {board && (
             <>
+              {switching && (
+                <LoginToUseBar
+                  login={login}
+                  waitingCard={waitingCard?.label ?? null}
+                />
+              )}
               {suggestion && (
                 <SwitchSuggestion
+                  needsLogin={!switching?.registered.has(suggestion.row.id)}
+                  onLogin={loginFor}
+                  loginBusy={switching?.loginBusy ?? false}
                   current={currentRow}
                   currentLabel={
                     pcRows.find((row) => row.isThisPc)?.currentLabel ?? null

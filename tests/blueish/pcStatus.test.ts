@@ -206,4 +206,16 @@ describe("time", () => {
     expect(formatAgo(NOW - 5 * 60_000, NOW)).toBe("5分前");
     expect(formatAgo(NOW - 3 * 86_400_000, NOW)).toBe("3日前");
   });
+
+  it("週・5時間枠が 95% 以上のアカウントはほぼ上限として、使える数に入れない", () => {
+    const b = board();
+    b.pcs[0].accounts[0].weeklyPct = 99;
+    const rows = buildAccountRows(b, NOW);
+    const nearly = rows.find((row) => row.id === "a:1")!;
+    expect(nearly.state).toBe("limited");
+    expect(nearly.nearlyLimited).toBe(true);
+    expect(nearly.availableAt).toBe(b.pcs[0].accounts[0].weeklyResetsAt);
+    const full = rows.find((row) => row.id === "b:1")!;
+    expect(full.nearlyLimited).toBe(false);
+  });
 });

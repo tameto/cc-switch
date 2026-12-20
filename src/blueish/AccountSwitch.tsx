@@ -5,7 +5,7 @@
 import { useState } from "react";
 import { ArrowRightLeft } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import type { AccountRow } from "./pcStatus";
+import { NEARLY_LIMITED_AT_PCT, type AccountRow } from "./pcStatus";
 import type { SwitchTarget } from "./switchTarget";
 import { formatWeekdayFirst } from "./time";
 
@@ -15,6 +15,9 @@ function pct(value: number | null | undefined): string {
   return value == null ? "—" : `${Math.round(value)}%`;
 }
 
+/** 未登録・再ログインが要るアカウントを、この PC でログインしてから使う */
+export type LoginFor = (row: AccountRow, use: boolean) => void;
+
 /** アカウントの一覧の「この PC で」の欄 */
 export function SwitchCell({
   row,
@@ -23,6 +26,8 @@ export function SwitchCell({
   registered,
   switching,
   onSwitch,
+  onLogin,
+  loginBusy = false,
   display,
 }: {
   row: AccountRow;
@@ -33,6 +38,10 @@ export function SwitchCell({
   /** 切り替え中のアカウント（無ければ null） */
   switching: string | null;
   onSwitch: SwitchTo;
+  /** 渡すと、未登録・再ログインが要るアカウントに「ログインして使う」を出す */
+  onLogin?: LoginFor;
+  /** ほかの行でログインの最中 */
+  loginBusy?: boolean;
   display: (pc: string) => string;
 }) {
   const [confirming, setConfirming] = useState(false);
@@ -44,28 +53,53 @@ export function SwitchCell({
       </span>
     );
   }
-  if (!registered) {
+
+  const reauth = registered && row.reauthOn.includes(thisPc);
+  // 切り替えるだけか、先にこの PC でログインするか
+  const needsLogin = !registered || reauth;
+  if (needsLogin && !onLogin) {
     return (
       <span
         className="whitespace-nowrap text-xs text-fg-3"
         title="この PC の CC Switch でこのアカウントにログインすると、ここから切り替えられます"
       >
-        この PC に未登録
+        {reauth ? "再ログインが必要" : "この PC に未登録"}
       </span>
     );
   }
 
-  const busy = switching !== null;
-  const reauth = row.reauthOn.includes(thisPc);
-  const limitedUntil =
-    row.state === "limited" ? formatWeekdayFirst(row.availableAt) : null;
-  const disabledReason = reauth
-    ? "この PC では再ログインが必要です"
-    : row.state === "limited"
-      ? `上限です${limitedUntil ? `（${limitedUntil} に復活）` : ""}`
-      : null;
+  const busy = switching !== null || loginBusy;
+  const limited = row.state === "limited";
+  const limitedUntil = limited ? formatWeekdayFirst(row.availableAt) : null;
+  const limitedText = `${row.nearlyLimited ? "ほぼ上限" : "上限"}です${
+    limitedUntil ? `（${limitedUntil} に復活）` : ""
+  }`;
+  // 上限のアカウントは切り替えない。ログインが要るなら登録だけはできる
+  const use = !limited;
+  const disabledReason = !needsLogin && limited ? limitedText : null;
   const others = row.usedBy.filter((pc) => pc !== thisPc);
-  const label = switching === row.id ? "切り替え中…" : "この PC で使う";
+  const run = () => {
+    if (needsLogin) onLogin?.(row, use);
+    else void onSwitch(row.id);
+  };
+  const label =
+    switching === row.id
+      ? "切り替え中…"
+      : !needsLogin
+        ? "この PC で使う"
+        : !use
+          ? "ログインだけする"
+          : reauth
+            ? "ログインし直して使う"
+            : "ログインして使う";
+  const title = needsLogin
+    ? `ブラウザでこのアカウントにログインして、この PC に登録します${
+        use ? "。終わるとこのアカウントに切り替えます" : `（${limitedText}）`
+      }`
+    : (disabledReason ??
+      (others.length > 0
+        ? `${others.map(display).join("、")} も使用中`
+        : "この PC の Claude Code をこのアカウントに切り替えます"));
 
   if (confirming && !disabledReason) {
     return (
@@ -80,7 +114,7 @@ export function SwitchCell({
             disabled={busy}
             onClick={() => {
               setConfirming(false);
-              void onSwitch(row.id);
+              run();
             }}
           >
             共用で使う
@@ -104,15 +138,8 @@ export function SwitchCell({
       size="compact"
       className="whitespace-nowrap"
       disabled={busy || disabledReason !== null}
-      title={
-        disabledReason ??
-        (others.length > 0
-          ? `${others.map(display).join("、")} も使用中`
-          : "この PC の Claude Code をこのアカウントに切り替えます")
-      }
-      onClick={() =>
-        others.length > 0 ? setConfirming(true) : void onSwitch(row.id)
-      }
+      title={title}
+      onClick={() => (use && others.length > 0 ? setConfirming(true) : run())}
     >
       {label}
     </Button>
@@ -121,6 +148,9 @@ export function SwitchCell({
 
 /** この PC のアカウントが上限・上限が近い時に、一覧の上に出す切り替えのおすすめ */
 export function SwitchSuggestion({
+  needsLogin = false,
+  onLogin,
+  loginBusy = false,
   current,
   currentLabel,
   target,
@@ -128,6 +158,10 @@ export function SwitchSuggestion({
   onSwitch,
   display,
 }: {
+  /** 勧めるアカウントがこの PC に未登録（ログインしてから使う） */
+  needsLogin?: boolean;
+  onLogin?: LoginFor;
+  loginBusy?: boolean;
   current: AccountRow | null;
   currentLabel: string | null;
   target: SwitchTarget;
@@ -142,7 +176,11 @@ export function SwitchSuggestion({
       : "この PC で使っているアカウントが分かりません。";
   } else if (current.state === "limited") {
     const at = formatWeekdayFirst(current.availableAt);
-    reason = `この PC の ${current.label} は上限です${at ? `（${at} に復活）` : ""}。`;
+    const usage =
+      (current.weeklyPct ?? 0) >= NEARLY_LIMITED_AT_PCT
+        ? `週 ${pct(current.weeklyPct)}`
+        : `5時間枠 ${pct(current.sessionPct)}`;
+    reason = `この PC の ${current.label} は${current.nearlyLimited ? "ほぼ上限" : "上限"}です（${usage}${at ? `・${at} に復活` : ""}）。`;
   } else {
     const usage =
       (current.sessionPct ?? 0) > (current.weeklyPct ?? 0)
@@ -161,11 +199,17 @@ export function SwitchSuggestion({
       <Button
         variant="neutral"
         size="compact"
-        disabled={switching !== null}
-        onClick={() => void onSwitch(row.id)}
+        disabled={switching !== null || loginBusy || (needsLogin && !onLogin)}
+        onClick={() =>
+          needsLogin ? onLogin?.(row, true) : void onSwitch(row.id)
+        }
       >
         <ArrowRightLeft className="mr-1 h-3.5 w-3.5" aria-hidden />
-        {switching === row.id ? "切り替え中…" : `${row.label} に切り替える`}
+        {switching === row.id
+          ? "切り替え中…"
+          : needsLogin
+            ? `${row.label} にログインして使う`
+            : `${row.label} に切り替える`}
       </Button>
     </div>
   );

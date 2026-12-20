@@ -191,8 +191,9 @@ describe("PcStatusPanel", () => {
     const rowOf = (email: string) =>
       within(accountTable.getByText(email).closest("tr")!);
     expect(rowOf("a@example.com").getByText("使用中")).toBeInTheDocument();
+    // この PC に未登録のアカウントは、ログインしてから使う
     expect(
-      rowOf("d@example.com").getByText("この PC に未登録"),
+      rowOf("d@example.com").getByRole("button", { name: "ログインして使う" }),
     ).toBeInTheDocument();
     expect(
       rowOf("a@example.com").queryByRole("button", { name: "この PC で使う" }),
@@ -247,5 +248,108 @@ describe("PcStatusPanel", () => {
     ).toBeInTheDocument();
     expect(screen.queryByText("この PC で")).toBeNull();
     expect(screen.queryByText(/に切り替える/)).toBeNull();
+  });
+
+  it("未登録のアカウントは「ログインして使う」で、ログインが済むとできたカードへ切り替える。99% はほぼ上限として切り替えない", async () => {
+    const usage = (id: string, weeklyPct: number) => ({
+      id,
+      email: `${id.slice(0, 1)}@example.com`,
+      weeklyPct,
+      weeklyResetsAt: inTwoDays,
+      requiresReauth: false,
+      queriedAt: now,
+    });
+    const startLogin = vi.fn();
+    server.use(
+      http.post("http://tauri.local/pc_status_sync", () =>
+        HttpResponse.json({
+          thisPc: "sub-note1",
+          repo: "owner/status",
+          published: false,
+          error: null,
+          pcs: [
+            {
+              pc: "sub-note1",
+              updatedAt: now,
+              appVersion: "4.0.59",
+              currentAccount: "a:1",
+              accounts: [usage("a:1", 50)],
+            },
+            {
+              pc: "mac-studio",
+              updatedAt: now,
+              appVersion: "4.0.59",
+              currentAccount: null,
+              accounts: [usage("b:1", 20), usage("c:1", 99)],
+            },
+          ],
+        }),
+      ),
+      http.post("http://tauri.local/auth_start_login", () => {
+        startLogin();
+        return HttpResponse.json({
+          provider: "claude_official",
+          device_code: "flow-1",
+          user_code: "",
+          verification_uri: "https://claude.ai/login",
+          expires_in: 600,
+          interval: 0,
+          browser_opened: true,
+        });
+      }),
+      http.post("http://tauri.local/auth_poll_for_account", () =>
+        HttpResponse.json({
+          id: "b:1",
+          provider: "claude_official",
+          login: "b@example.com",
+          avatar_url: null,
+          authenticated_at: 0,
+          is_default: false,
+          github_domain: "",
+          requires_reauth: false,
+        }),
+      ),
+    );
+    const onSwitch = vi.fn().mockResolvedValue(undefined);
+    const client = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const view = (providers: Record<string, Provider>) => (
+      <QueryClientProvider client={client}>
+        <PcStatusPanel switcher={{ providers, onSwitch }} />
+      </QueryClientProvider>
+    );
+    const { rerender } = render(view({}));
+    const user = userEvent.setup();
+
+    expect(
+      await screen.findByText(/使える 2 \/ 3 アカウント/),
+    ).toBeInTheDocument();
+    const accountTable = within(screen.getAllByRole("table")[1]);
+    const rowOf = (email: string) =>
+      within(accountTable.getByText(email).closest("tr")!);
+    expect(rowOf("c@example.com").getByText("ほぼ上限")).toBeInTheDocument();
+    expect(
+      rowOf("c@example.com").getByRole("button", { name: "ログインだけする" }),
+    ).toBeInTheDocument();
+
+    await user.click(
+      rowOf("b@example.com").getByRole("button", { name: "ログインして使う" }),
+    );
+    expect(startLogin).toHaveBeenCalledTimes(1);
+    // ログインが済むと、カードができるのを待つ
+    expect(
+      await screen.findByText(
+        /ログインしました。b@example.com のカードができ次第/,
+        undefined,
+        { timeout: 5000 },
+      ),
+    ).toBeInTheDocument();
+    expect(onSwitch).not.toHaveBeenCalled();
+
+    // 後ろ側がアカウントのカードを作ると、そのカードへ切り替える
+    const card = accountCard("b:1");
+    rerender(view({ [card.id]: card }));
+    await waitFor(() => expect(onSwitch).toHaveBeenCalledWith(card));
   });
 });

@@ -65,6 +65,9 @@ export const STALE_AFTER_MS = 90 * 60 * 1000;
 
 export type AccountState = "available" | "limited" | "unknown";
 
+/** 週・5時間枠の使用率がこれ以上なら、残りがほぼ無いとみて上限と同じに扱う（99% で「使える」と出さない） */
+export const NEARLY_LIMITED_AT_PCT = 95;
+
 export interface AccountRow {
   id: string;
   label: string;
@@ -88,6 +91,8 @@ export interface AccountRow {
   state: AccountState;
   /** limited の時、使えるようになる時刻 */
   availableAt: string | null;
+  /** limited のうち、100% にはまだ達していない（ほぼ上限） */
+  nearlyLimited: boolean;
 }
 
 export function accountLabel(id: string, email?: string | null): string {
@@ -148,13 +153,16 @@ export function buildAccountRows(
     const session = effective(usage.sessionPct, usage.sessionResetsAt, now);
     let state: AccountState = "unknown";
     let availableAt: string | null = null;
+    let nearlyLimited = false;
     if (weekly.pct != null) {
-      if (weekly.pct >= 100) {
+      if (weekly.pct >= NEARLY_LIMITED_AT_PCT) {
         state = "limited";
         availableAt = usage.weeklyResetsAt ?? null;
-      } else if (session.pct != null && session.pct >= 100) {
+        nearlyLimited = weekly.pct < 100;
+      } else if (session.pct != null && session.pct >= NEARLY_LIMITED_AT_PCT) {
         state = "limited";
         availableAt = usage.sessionResetsAt ?? null;
+        nearlyLimited = session.pct < 100;
       } else {
         state = "available";
       }
@@ -176,6 +184,7 @@ export function buildAccountRows(
       source: pc,
       state,
       availableAt,
+      nearlyLimited,
     });
   }
 

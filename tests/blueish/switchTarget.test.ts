@@ -47,6 +47,7 @@ function row(id: string, extra: Partial<AccountRow> = {}): AccountRow {
     source: "mac-studio",
     state: "available",
     availableAt: null,
+    nearlyLimited: false,
     ...extra,
   };
 }

@@ -51,7 +51,7 @@ function useClaudeLoginBlocked(): "wsl" | "overrideDir" | null {
  * 浏览器授权后回不到本机（远程桌面、浏览器拦了本机地址）时的退路：把浏览器地址栏里的
  * 地址，或登录页上显示的代码粘贴进来，交给正在等待的 `claude auth login`。
  */
-function ClaudePasteCode({ flowId }: { flowId: string }) {
+export function ClaudePasteCode({ flowId }: { flowId: string }) {
   const { t } = useTranslation();
   const [open, setOpen] = React.useState(false);
   const [value, setValue] = React.useState("");

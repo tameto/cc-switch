@@ -251,7 +251,12 @@ describe("reset countdown on the card", () => {
     expect(container.firstElementChild).toHaveClass(
       "[--reset-slot:calc(var(--w-quota-reset)+6px)]",
     );
-    expect(screen.getByText("2h30m")).toBeInTheDocument();
+    // BLUEISH 版: カードは「金 22:00」のように曜日と時刻、残り時間は読み上げ用の文に入る
+    expect(
+      screen.getByText(
+        /^subscription\.resetsIn（[日月火水木金土] \d{2}:\d{2}）$/,
+      ),
+    ).toBeInTheDocument();
 
     // 周期档位带有效 pace 徽标：同时预留 --w-quota-pace 宽度
     rerender(

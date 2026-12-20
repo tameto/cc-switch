@@ -541,6 +541,16 @@ export const handlers = [
   http.post(`${TAURI_ENDPOINT}/claude_account_submit_paste`, () =>
     success(null),
   ),
+  // BLUEISH 版: 全 PC の状況（試験では空）
+  http.post(`${TAURI_ENDPOINT}/pc_status_sync`, () =>
+    success({
+      thisPc: "test-pc",
+      repo: "owner/status",
+      pcs: [],
+      published: false,
+      error: null,
+    }),
+  ),
   http.post(`${TAURI_ENDPOINT}/get_claude_login_switch`, () =>
     success({
       active: true,

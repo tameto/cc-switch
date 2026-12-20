@@ -137,6 +137,7 @@ export function AccountQuotaColumn({
   const resetCell = (line: QuotaLine) => (
     <ResetSlot
       countdown={countdownStr(line.resetsAt, now)}
+      resetsAt={line.resetsAt}
       className="w-[var(--auth-quota-reset)]"
     />
   );

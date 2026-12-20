@@ -121,9 +121,12 @@ describe("Claude Fable subscription quota", () => {
     expect(screen.getByText("88%")).toHaveClass("text-green-600");
     expect(screen.getByText("88%").parentElement).toHaveClass("text-fg-2");
     // 重置倒计时直接写在每行后面：5 小时那行没有重置时间，留空占位；合并行写最近的那次
-    expect(screen.getByText("2d12h")).toBeInTheDocument();
+    // BLUEISH 版: 残り時間はカードの読み上げ用の文（「2d12h后重置（土 09:00）」）に入る
+    expect(screen.getByText(/^2d12h后重置（/)).toBeInTheDocument();
     expect(
-      screen.getAllByText(/后重置$/).map((node) => node.textContent),
+      screen
+        .getAllByText(/后重置（.+）$/)
+        .map((node) => node.textContent?.replace(/（.+）$/, "")),
     ).toEqual(["2d12h后重置"]);
     // 悬停说明照旧逐档写全
     expect(screen.getByRole("button").getAttribute("title")).toContain(

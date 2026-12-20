@@ -21,6 +21,7 @@ import AgyAccountQuotaFooter from "@/components/AgyAccountQuotaFooter";
 import { ClaudeBoundAccountLine } from "@/components/providers/forms/ClaudeOfficialSection";
 import { GrokBoundAccountLine } from "@/components/providers/forms/GrokOfficialAccount";
 import ClaudeAccountQuotaFooter from "@/components/ClaudeAccountQuotaFooter";
+import { AccountPcChips } from "@/blueish/AccountPcChips";
 import { claudePlanLabel } from "@/lib/claudePlan";
 import {
   subscriptionKeys,
@@ -567,6 +568,10 @@ export function ProviderCard({
             {presentation.chips.map((chip) => (
               <CardChipBadge key={chip.key} chip={chip} />
             ))}
+            {/* BLUEISH 版: このアカウントを今使っている PC のラベル */}
+            {claudeBoundAccountId && (
+              <AccountPcChips accountId={claudeBoundAccountId} />
+            )}
             {presentation.showHealth && health && (
               <HealthChip
                 consecutiveFailures={health.consecutive_failures}

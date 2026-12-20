@@ -220,7 +220,11 @@ describe("UI text in JSX", () => {
   it("has no CJK text in JSX", () => {
     const found: string[] = [];
     const files = readdirSync(src, { recursive: true, encoding: "utf8" });
-    for (const file of files.filter((f) => f.endsWith(".tsx"))) {
+    // BLUEISH 版: src/blueish/ は日本語だけの社内向けの画面なので対象外
+    const checked = files.filter(
+      (f) => f.endsWith(".tsx") && !f.split(path.sep).includes("blueish"),
+    );
+    for (const file of checked) {
       const source = ts.createSourceFile(
         file,
         readFileSync(path.join(src, file), "utf8"),

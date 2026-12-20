@@ -13,6 +13,9 @@ import { getSettings, setSettings } from "../msw/state";
 import { createTestQueryClient } from "../utils/testQueryClient";
 import type { AppIdWith } from "@/config/appSpecs";
 
+// BLUEISH 版: 上流のモード切り替えの試験を残すため、「PC とアカウント」を外して流す
+vi.mock("@/blueish/PcStatusPanel", () => ({ PcStatusPanel: () => null }));
+
 vi.mock("sonner", () => ({
   toast: {
     success: vi.fn(),

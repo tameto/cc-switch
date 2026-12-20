@@ -1,4 +1,5 @@
 import { createPortal } from "react-dom";
+import { PcStatusPanel } from "@/blueish/PcStatusPanel";
 import { badgeVariants } from "@/components/ui/badge";
 import { HoverTip } from "@/components/ui/hover-tip";
 import { cn } from "@/lib/utils";
@@ -663,6 +664,17 @@ export function SwitchModePanel({
         {notices.length > 0 && (
           <div role="status" className="mb-3 flex flex-col gap-2">
             {notices}
+          </div>
+        )}
+        {/* BLUEISH 版: 全 PC とアカウントの状況 */}
+        {app === "claude" && (
+          <div className="mb-3">
+            <PcStatusPanel
+              switcher={{
+                providers,
+                onSwitch: (provider) => onSwitch(provider),
+              }}
+            />
           </div>
         )}
         <ProviderList

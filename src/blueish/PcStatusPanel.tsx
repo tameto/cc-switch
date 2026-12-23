@@ -44,6 +44,7 @@ import {
   formatMonthDay,
   formatRemaining,
   formatWeekdayFirst,
+  formatWeekdayTime,
   isPast,
 } from "./time";
 
@@ -109,6 +110,24 @@ function ResetCell({
       <div className="whitespace-nowrap text-xs text-fg-3">
         {formatMonthDay(resetsAt)} ・ {formatRemaining(resetsAt, now)}
       </div>
+    </div>
+  );
+}
+
+/** リセット券の残りと一番早い期限。「—」は取れていない（0 枚とは別） */
+function ResetCreditsCell({
+  left,
+  expiresAt,
+}: {
+  left: number | null | undefined;
+  expiresAt: string | null | undefined;
+}) {
+  if (left == null) return <span className="text-fg-3">—</span>;
+  const until = left > 0 ? formatWeekdayTime(expiresAt) : null;
+  return (
+    <div className="whitespace-nowrap leading-tight">
+      <div>{left} 枚</div>
+      {until && <div className="text-xs text-fg-3">{until} まで</div>}
     </div>
   );
 }
@@ -296,9 +315,10 @@ function PcTable({
                 />
               </td>
               <td className="py-2 pr-3">
-                {row.current?.resetCredits == null
-                  ? dash
-                  : `${row.current.resetCredits} 枚`}
+                <ResetCreditsCell
+                  left={row.resetCredits}
+                  expiresAt={row.resetCreditsExpiresAt}
+                />
               </td>
               <td className="py-2 whitespace-nowrap">
                 {row.updatedAt == null ? (
@@ -425,11 +445,10 @@ function AccountTable({
                 )}
             </td>
             <td className="py-2 pr-3 whitespace-nowrap">
-              {row.resetCredits == null ? (
-                <span className="text-fg-3">—</span>
-              ) : (
-                `${row.resetCredits} 枚`
-              )}
+              <ResetCreditsCell
+                left={row.resetCredits}
+                expiresAt={row.resetCreditsExpiresAt}
+              />
             </td>
             <td className="py-2 whitespace-nowrap text-xs text-fg-3">
               {formatAgo(row.queriedAt, now) ?? "—"}

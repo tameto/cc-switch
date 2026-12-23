@@ -218,4 +218,32 @@ describe("time", () => {
     const full = rows.find((row) => row.id === "b:1")!;
     expect(full.nearlyLimited).toBe(false);
   });
+
+  it("リセット券は、使用率の新しい PC が読めていなくても、券を読めた PC の新しい値を使う", () => {
+    const b = board();
+    const mine = b.pcs[0].accounts[1];
+    mine.resetCreditsExpiresAt = "2026-12-25T07:59:00+00:00";
+    mine.resetCreditsAt = NOW - 3_600_000;
+    // 前の版の PC: 使用率は新しいが、券は null
+    b.pcs[1].accounts[0].queriedAt = NOW;
+    const row = buildAccountRows(b, NOW).find((r) => r.id === "b:1")!;
+    expect(row.source).toBe("macbook");
+    expect(row.resetCredits).toBe(2);
+    expect(row.resetCreditsExpiresAt).toBe("2026-12-25T07:59:00+00:00");
+    const pc = buildPcRows(b, NOW).find((r) => r.pc === "macbook")!;
+    expect(pc.resetCredits).toBe(2);
+    // 期限が過ぎた値は出さない
+    const later = Date.parse("2026-12-26T00:00:00Z");
+    expect(
+      buildAccountRows(b, later).find((r) => r.id === "b:1")!.resetCredits,
+    ).toBeNull();
+  });
+
+  it("リセット券の 0 枚と、取れていないを分ける", () => {
+    const b = board();
+    b.pcs[0].accounts[0].resetCredits = 0;
+    const rows = buildAccountRows(b, NOW);
+    expect(rows.find((r) => r.id === "a:1")!.resetCredits).toBe(0);
+    expect(rows.find((r) => r.id === "c:1")!.resetCredits).toBeNull();
+  });
 });

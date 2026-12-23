@@ -15,6 +15,10 @@ export interface AccountUsage {
   sessionResetsAt?: string | null;
   /** リセット券の残り。null は取れていない（0 枚とは別） */
   resetCredits?: number | null;
+  /** リセット券のうち一番早い期限。前の版の PC の書き出しには無い */
+  resetCreditsExpiresAt?: string | null;
+  /** リセット券を取った時刻（使用率の取得とは別） */
+  resetCreditsAt?: number | null;
   requiresReauth: boolean;
   queriedAt?: number | null;
 }
@@ -85,6 +89,8 @@ export interface AccountRow {
   sessionPct: number | null;
   sessionResetsAt: string | null;
   resetCredits: number | null;
+  /** リセット券のうち一番早い期限 */
+  resetCreditsExpiresAt?: string | null;
   queriedAt: number | null;
   /** 使用率を取った PC */
   source: string | null;
@@ -107,6 +113,33 @@ function effective(
   if (pct == null || !Number.isFinite(pct)) return { pct: null, passed: false };
   if (isPast(resetsAt, now)) return { pct: 0, passed: true };
   return { pct, passed: false };
+}
+
+/**
+ * リセット券は、券を読めた PC のうち一番新しく取った値を使う。
+ * 使用率の新しい PC（前の版など）が券を読めていないことがあるため、使用率とは別に選ぶ。
+ */
+function latestResetCredits(
+  board: PcStatusBoard,
+  id: string,
+  now: number,
+): { left: number | null; expiresAt: string | null } {
+  const at = (usage: AccountUsage) =>
+    usage.resetCreditsAt ?? usage.queriedAt ?? 0;
+  let best: AccountUsage | null = null;
+  for (const pc of board.pcs) {
+    for (const usage of pc.accounts) {
+      if (usage.id !== id || usage.resetCredits == null) continue;
+      if (!best || at(usage) > at(best)) best = usage;
+    }
+  }
+  // 一番早い期限が過ぎた値は、残りが何枚か分からない
+  if (!best || isPast(best.resetCreditsExpiresAt, now))
+    return { left: null, expiresAt: null };
+  return {
+    left: best.resetCredits ?? null,
+    expiresAt: best.resetCreditsExpiresAt ?? null,
+  };
 }
 
 /** PC ごとの一覧をアカウントごとに組み替える。同じアカウントは一番新しく取った使用率を使う。 */
@@ -151,6 +184,7 @@ export function buildAccountRows(
   for (const [id, { usage, pc }] of latest) {
     const weekly = effective(usage.weeklyPct, usage.weeklyResetsAt, now);
     const session = effective(usage.sessionPct, usage.sessionResetsAt, now);
+    const resets = latestResetCredits(board, id, now);
     let state: AccountState = "unknown";
     let availableAt: string | null = null;
     let nearlyLimited = false;
@@ -179,7 +213,8 @@ export function buildAccountRows(
       weeklyResetPassed: weekly.passed,
       sessionPct: session.pct,
       sessionResetsAt: session.passed ? null : (usage.sessionResetsAt ?? null),
-      resetCredits: usage.resetCredits ?? null,
+      resetCredits: resets.left,
+      resetCreditsExpiresAt: resets.expiresAt,
       queriedAt: usage.queriedAt ?? null,
       source: pc,
       state,
@@ -227,6 +262,9 @@ export interface PcRow {
   currentAccount: string | null;
   currentLabel: string | null;
   current: AccountUsage | null;
+  /** 使用中のアカウントのリセット券（全 PC の分から） */
+  resetCredits?: number | null;
+  resetCreditsExpiresAt?: string | null;
   accountCount: number;
 }
 
@@ -310,6 +348,9 @@ export function buildPcRows(board: PcStatusBoard, now = Date.now()): PcRow[] {
     const labels = board.labels ?? {};
     const labelKey = node?.name ?? pc.pc;
     const current = findAccount(board, pc.currentAccount, pc.pc);
+    const resets = pc.currentAccount
+      ? latestResetCredits(board, pc.currentAccount, now)
+      : null;
     return {
       pc: pc.pc,
       labelKey,
@@ -327,6 +368,8 @@ export function buildPcRows(board: PcStatusBoard, now = Date.now()): PcRow[] {
         ? accountLabel(pc.currentAccount, current?.email)
         : null,
       current,
+      resetCredits: resets?.left ?? null,
+      resetCreditsExpiresAt: resets?.expiresAt ?? null,
       accountCount: pc.accounts.length,
     };
   });

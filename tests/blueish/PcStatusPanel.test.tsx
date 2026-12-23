@@ -72,6 +72,7 @@ describe("PcStatusPanel", () => {
                   requiresReauth: false,
                   queriedAt: now,
                   resetCredits: 2,
+                  resetCreditsExpiresAt: inTwoDays,
                 },
               ],
             },
@@ -102,6 +103,11 @@ describe("PcStatusPanel", () => {
       accountTable.getByText(/^[日月火水木金土]曜 \d{2}:\d{2} に復活$/),
     ).toBeInTheDocument();
     expect(accountTable.getByText("2 枚")).toBeInTheDocument();
+    expect(
+      accountTable.getByText(
+        /^\d{1,2}\/\d{1,2}\([日月火水木金土]\) \d{2}:\d{2} まで$/,
+      ),
+    ).toBeInTheDocument();
     expect(
       screen.getByText(/この PC の状況を書き出しました/),
     ).toBeInTheDocument();

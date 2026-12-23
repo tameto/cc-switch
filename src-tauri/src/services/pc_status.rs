@@ -1041,7 +1041,7 @@ mod tests {
         }
     }
 
-    /// 券つきの返り（`cedar_ember=1` で聞いた時の形。値は作り物）
+    /// 券つきの控え（Claude Code が `.claude.json` に残す形。値は作り物）
     fn with_resets(mut body: Value, grants: Value) -> Value {
         body["cedar_ember"] =
             json!({"eligible": true, "ineligible_reason": null, "grants": grants});
@@ -1127,6 +1127,63 @@ mod tests {
         let mut expired = old.clone();
         expired.accounts[0].reset_credits_expires_at = Some("1970-01-01T00:00:00+00:00".into());
         assert_eq!(carried(&expired, 1_000), (None, None));
+    }
+
+    #[test]
+    fn reset_credits_of_another_account_or_past_expiry_are_not_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".claude.json");
+        let read = |cache_owner: &str, ends_at: &str| {
+            let utilization = with_resets(
+                usage_body(40.0, "2099-01-01T00:00:00+00:00"),
+                json!([{"resets_left": 1, "ends_at": ends_at}]),
+            );
+            std::fs::write(
+                &path,
+                serde_json::to_vec(&json!({
+                    "oauthAccount": {"accountUuid": "u1", "emailAddress": "me@example.com"},
+                    "cachedUsageUtilization": {
+                        "accountUuid": cache_owner, "fetchedAtMs": 1000, "utilization": utilization,
+                    },
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let read_cached = crate::services::claude_account::usage::read_cached(&path, "u1")
+                .map(|cached| (cached.utilization, cached.fetched_at_ms));
+            // アプリに登録したアカウントと、登録していない今のログインの両方の道
+            let registered = account("u1:o1", None, read_cached);
+            let login = current_login_account(&path, "u1:o1").unwrap();
+            [registered, login]
+                .map(|local| collect("pc", None, vec![local], 2000).accounts[0].reset_credits)
+        };
+        assert_eq!(read("u1", END), [Some(1), Some(1)]);
+        // 控えが別のアカウントの物なら、枚数を出さない
+        assert_eq!(read("u2", END), [None, None]);
+        // 期限の過ぎた券は、今使える枚数に数えない
+        assert_eq!(read("u1", "2020-01-01T00:00:00+00:00"), [Some(0), Some(0)]);
+    }
+
+    #[test]
+    fn published_reset_credits_have_only_count_expiry_and_time() {
+        let body = with_resets(
+            usage_body(40.0, "2099-01-01T00:00:00+00:00"),
+            json!([{"id": "grant-id", "label": "grant label", "resets_left": 1, "ends_at": END}]),
+        );
+        let status = collect("pc", None, vec![account("a", None, Some((body, 7)))], 8);
+        let published = serde_json::to_value(&status).unwrap();
+        let usage = published["accounts"][0].as_object().unwrap();
+        let mut keys: Vec<_> = usage.keys().filter(|key| key.contains("reset")).collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            ["resetCredits", "resetCreditsAt", "resetCreditsExpiresAt"]
+        );
+        assert_eq!(usage["resetCredits"], 1);
+        assert_eq!(usage["resetCreditsExpiresAt"], END);
+        assert_eq!(usage["resetCreditsAt"], 7);
+        let text = published.to_string();
+        assert!(!text.contains("grant") && !text.contains("cedar_ember"));
     }
 
     #[test]

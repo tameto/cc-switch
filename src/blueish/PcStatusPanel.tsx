@@ -114,15 +114,28 @@ function ResetCell({
   );
 }
 
-/** リセット券の残りと一番早い期限。「—」は取れていない（0 枚とは別） */
+/**
+ * リセット券の残りと一番早い期限。枚数は、アカウントを使用中の PC の Claude Code の控えからだけ
+ * 読める。読めない時は訳を書く（0 枚とは別）
+ */
 function ResetCreditsCell({
   left,
   expiresAt,
+  inUse,
 }: {
   left: number | null | undefined;
   expiresAt: string | null | undefined;
+  /** どれかの PC で使用中か */
+  inUse: boolean;
 }) {
-  if (left == null) return <span className="text-fg-3">—</span>;
+  if (left == null)
+    return (
+      <div className="max-w-[150px] whitespace-normal text-xs leading-tight text-fg-3">
+        {inUse
+          ? "使用中の PC でまだ読めていません"
+          : "このアカウントを使っている PC で表示されます"}
+      </div>
+    );
   const until = left > 0 ? formatWeekdayTime(expiresAt) : null;
   return (
     <div className="whitespace-nowrap leading-tight">
@@ -315,10 +328,15 @@ function PcTable({
                 />
               </td>
               <td className="py-2 pr-3">
-                <ResetCreditsCell
-                  left={row.resetCredits}
-                  expiresAt={row.resetCreditsExpiresAt}
-                />
+                {row.currentAccount ? (
+                  <ResetCreditsCell
+                    left={row.resetCredits}
+                    expiresAt={row.resetCreditsExpiresAt}
+                    inUse
+                  />
+                ) : (
+                  dash
+                )}
               </td>
               <td className="py-2 whitespace-nowrap">
                 {row.updatedAt == null ? (
@@ -448,6 +466,7 @@ function AccountTable({
               <ResetCreditsCell
                 left={row.resetCredits}
                 expiresAt={row.resetCreditsExpiresAt}
+                inUse={row.usedBy.length > 0}
               />
             </td>
             <td className="py-2 whitespace-nowrap text-xs text-fg-3">

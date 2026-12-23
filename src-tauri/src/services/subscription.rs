@@ -492,8 +492,7 @@ async fn query_claude_quota(access_token: &str) -> Result<SubscriptionQuota, Str
     let client = crate::proxy::http_client::get();
 
     let resp = client
-        // cedar_ember=1: リセット券の状況も返してもらう（Claude Code と同じ聞き方。読むだけ）
-        .get("https://api.anthropic.com/api/oauth/usage?cedar_ember=1")
+        .get("https://api.anthropic.com/api/oauth/usage")
         .header("Authorization", format!("Bearer {access_token}"))
         .header("anthropic-beta", "oauth-2025-04-20")
         .header("Accept", "application/json")
@@ -542,10 +541,6 @@ async fn query_claude_quota(access_token: &str) -> Result<SubscriptionQuota, Str
         }
     };
 
-    log::info!(
-        "[Claude] reset credits: {}",
-        claude_reset_credits_shape(&body)
-    );
     Ok(parse_claude_quota(&body))
 }
 
@@ -676,9 +671,10 @@ pub(crate) fn parse_claude_quota(body: &serde_json::Value) -> SubscriptionQuota 
 }
 
 /// BLUEISH 版: Claude のリセット券（claude.ai の Settings > Usage・Claude Code の `/limit-reset`）。
-/// `cedar_ember=1` を付けて聞いた時だけ、返りの `cedar_ember.grants[]` に券の種類ごとの
-/// `resets_left`（残り）と `ends_at`（期限）が入る。まだ始まっていない券・期限の過ぎた券は数えない。
-/// 聞いていない・対象外・形が読めない時は None（0 枚とは区別する）。
+/// Claude Code が `.claude.json` に残した使用量の控えの `cedar_ember.grants[]` に、券の種類ごとの
+/// `resets_left`（残り）と `ends_at`（期限）が入る。アプリが直接聞いた返りには入らない（サーバーが
+/// Claude Code と claude.ai 以外の呼び手には返さない）。まだ始まっていない券・期限の過ぎた券は数えない。
+/// 控えに無い・対象外・形が読めない時は None（0 枚とは区別する）。
 fn claude_reset_credits(
     body: &serde_json::Value,
     now: chrono::DateTime<chrono::Utc>,
@@ -724,32 +720,6 @@ fn claude_reset_credits(
             .map(|end| end.map(|end| end.to_rfc3339()))
             .collect(),
     })
-}
-
-/// 券が取れない時に訳を追えるように、返りの形だけを書く（値・アカウントは書かない）。
-fn claude_reset_credits_shape(body: &serde_json::Value) -> String {
-    match body.get("cedar_ember") {
-        None => "missing".to_string(),
-        Some(serde_json::Value::Null) => "null".to_string(),
-        Some(status) => {
-            let reason: String = status
-                .get("ineligible_reason")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("-")
-                .chars()
-                .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
-                .take(40)
-                .collect();
-            format!(
-                "eligible={:?} grants={:?} reason={reason}",
-                status.get("eligible").and_then(serde_json::Value::as_bool),
-                status
-                    .get("grants")
-                    .and_then(serde_json::Value::as_array)
-                    .map(Vec::len),
-            )
-        }
-    }
 }
 
 // ── Codex 凭据读取 ──────────────────────────────────────
@@ -1916,32 +1886,16 @@ pub async fn get_claude_account_quota(
         snapshot::store::Slot::Default { .. } => None,
         snapshot::store::Slot::Account(dir) => Some(dir.clone()),
     };
-    let (cached, renewed) = tokio::task::spawn_blocking(move || {
+    let cached = tokio::task::spawn_blocking(move || {
         let ran = usage::refresh_via_cli(&account, config_dir.as_deref());
         // Claude Code 刷新时会续上登录：记下新的过期时间，免得界面按旧的报「要重新登录」
         if let Some(dir) = config_dir.filter(|_| ran && !snapshot::is_live(&account)) {
             snapshot::note_login_expiry(&data_dir_for_expiry, &account, &dir);
         }
-        // BLUEISH 版: `claude -p /usage` のキャッシュにはリセット券が入らない。ログインが新しくなった
-        // 直後なので、同じ口を 1 回だけ直接聞き直す
-        let renewed = ran
-            .then(|| snapshot::store::platform_store().read(&slot).ok().flatten())
-            .flatten();
-        (usage::read_cached(&profile, &account_uuid), renewed)
+        usage::read_cached(&profile, &account_uuid)
     })
     .await
     .map_err(|error| error.to_string())?;
-    if let Some(renewed) = renewed {
-        let json = String::from_utf8_lossy(&renewed.to_bytes()).into_owned();
-        let (token, status, _) = parse_claude_credentials_json(&json);
-        if let (Some(token), CredentialStatus::Valid) = (token, status) {
-            if let Ok(quota) = query_claude_quota(&token).await {
-                if quota.success {
-                    return Ok(with_plan(quota));
-                }
-            }
-        }
-    }
     Ok(with_plan(account_quota_with_cache(
         direct,
         cached,
@@ -2471,24 +2425,6 @@ mod tests {
         );
         assert_eq!(read(serde_json::Value::Null), None);
         assert!(claude_reset_credits(&serde_json::json!({}), now).is_none());
-    }
-
-    #[test]
-    fn claude_reset_credits_shape_has_no_values() {
-        assert_eq!(
-            claude_reset_credits_shape(&serde_json::json!({})),
-            "missing"
-        );
-        assert_eq!(
-            claude_reset_credits_shape(&serde_json::json!({"cedar_ember": null})),
-            "null"
-        );
-        assert_eq!(
-            claude_reset_credits_shape(&serde_json::json!({"cedar_ember": {
-                "eligible": false, "ineligible_reason": "no grant: a@b.c", "grants": [],
-            }})),
-            "eligible=Some(false) grants=Some(0) reason=nograntabc"
-        );
     }
 
     #[test]

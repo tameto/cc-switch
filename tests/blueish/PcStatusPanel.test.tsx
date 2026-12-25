@@ -72,6 +72,15 @@ describe("PcStatusPanel", () => {
                   requiresReauth: false,
                   queriedAt: now,
                   resetCredits: 2,
+                  resetCreditsExpiresAt: inTwoDays,
+                },
+                {
+                  id: "c:1",
+                  email: "c@example.com",
+                  weeklyPct: 100,
+                  weeklyResetsAt: inTwoDays,
+                  requiresReauth: false,
+                  queriedAt: now,
                 },
               ],
             },
@@ -88,7 +97,7 @@ describe("PcStatusPanel", () => {
     );
     renderPanel();
     expect(
-      await screen.findByText(/使える 1 \/ 2 アカウント ・ 2 台/),
+      await screen.findByText(/使える 1 \/ 3 アカウント ・ 2 台/),
     ).toBeInTheDocument();
     const tables = screen.getAllByRole("table");
     const pcTable = within(tables[0]);
@@ -97,11 +106,26 @@ describe("PcStatusPanel", () => {
     expect(pcTable.getByText(/止まっているかも/)).toBeInTheDocument();
     const accountTable = within(tables[1]);
     expect(accountTable.getByText("使える")).toBeInTheDocument();
-    expect(accountTable.getByText("上限")).toBeInTheDocument();
+    expect(accountTable.getAllByText("上限")).toHaveLength(2);
     expect(
-      accountTable.getByText(/^[日月火水木金土]曜 \d{2}:\d{2} に復活$/),
-    ).toBeInTheDocument();
+      accountTable.getAllByText(/^[日月火水木金土]曜 \d{2}:\d{2} に復活$/),
+    ).toHaveLength(2);
     expect(accountTable.getByText("2 枚")).toBeInTheDocument();
+    // ほかの PC（macbook）が使用中のアカウントの分も、PC の行に出る
+    const macbook = pcTable.getByText("macbook").closest("tr")!;
+    expect(within(macbook).getByText("2 枚")).toBeInTheDocument();
+    // 読めていないアカウントは「—」でなく訳を出す（a は使用中・c はどの PC も使っていない）
+    expect(
+      accountTable.getByText("使用中の PC でまだ読めていません"),
+    ).toBeInTheDocument();
+    expect(
+      accountTable.getByText("このアカウントを使っている PC で表示されます"),
+    ).toBeInTheDocument();
+    expect(
+      accountTable.getByText(
+        /^\d{1,2}\/\d{1,2}\([日月火水木金土]\) \d{2}:\d{2} まで$/,
+      ),
+    ).toBeInTheDocument();
     expect(
       screen.getByText(/この PC の状況を書き出しました/),
     ).toBeInTheDocument();

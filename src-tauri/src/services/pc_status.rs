@@ -28,6 +28,9 @@ const HEARTBEAT_MS: i64 = 30 * 60 * 1000;
 const GH_TIMEOUT: Duration = Duration::from_secs(25);
 const CONFIG_FILE: &str = "blueish.json";
 
+/// 新しく読めないリセット券を、前の書き出しから引き継ぐ長さ
+const RESET_CREDITS_KEEP_MS: i64 = 24 * 60 * 60 * 1000;
+
 /// `~/.cc-switch/blueish.json`
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -54,6 +57,12 @@ pub struct AccountUsage {
     pub session_resets_at: Option<String>,
     /// リセット券の残り。None は「取れていない」（0 枚とは別）
     pub reset_credits: Option<usize>,
+    /// リセット券のうち一番早い期限（ISO 8601）。前の版の書き出しには無い
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_credits_expires_at: Option<String>,
+    /// リセット券を取った時刻（Unix ミリ秒）。使用率だけ新しく取れることがあるので別に持つ
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_credits_at: Option<i64>,
     pub requires_reauth: bool,
     /// 使用率を取った時刻（Unix ミリ秒）
     pub queried_at: Option<i64>,
@@ -220,6 +229,16 @@ pub fn collect(
                     *at,
                 )
             });
+            let reset = newest_reset_credits(
+                [
+                    account
+                        .live_quota
+                        .as_ref()
+                        .map(|q| (q, q.queried_at.unwrap_or(0))),
+                    from_cache.as_ref().map(|(q, at)| (q, *at)),
+                ],
+                now_ms,
+            );
             let (quota, queried_at) = match (account.live_quota, from_cache) {
                 (Some(live), Some((cached, cached_at)))
                     if cached_at > live.queried_at.unwrap_or(0) =>
@@ -243,10 +262,9 @@ pub fn collect(
                 weekly_resets_at: weekly.and_then(|t| t.resets_at.clone()),
                 session_pct: session.map(|t| t.utilization),
                 session_resets_at: session.and_then(|t| t.resets_at.clone()),
-                reset_credits: quota
-                    .as_ref()
-                    .and_then(|q| q.reset_credits.as_ref())
-                    .map(|credits| credits.expires_at.len()),
+                reset_credits: reset.as_ref().map(|(left, _, _)| *left),
+                reset_credits_expires_at: reset.as_ref().and_then(|(_, first, _)| first.clone()),
+                reset_credits_at: reset.map(|(_, _, at)| at),
                 requires_reauth: account.requires_reauth,
                 queried_at,
             }
@@ -263,6 +281,30 @@ pub fn collect(
     }
 }
 
+/// リセット券の（残り・一番早い期限・取った時刻）。アプリが取った分と Claude Code のキャッシュの
+/// うち、券が読めた新しい方を使う（使用率の新しい方に券が入っているとは限らない）。
+/// 取った後に期限の過ぎた券は数えない。
+fn newest_reset_credits(
+    sources: [Option<(&SubscriptionQuota, i64)>; 2],
+    now_ms: i64,
+) -> Option<(usize, Option<String>, i64)> {
+    let (credits, at) = sources
+        .into_iter()
+        .flatten()
+        .filter_map(|(quota, at)| quota.reset_credits.as_ref().map(|credits| (credits, at)))
+        .max_by_key(|(_, at)| *at)?;
+    let left: Vec<_> = credits
+        .expires_at
+        .iter()
+        .filter(|end| !end.as_deref().is_some_and(|end| is_past(end, now_ms)))
+        .collect();
+    Some((left.len(), left.first().and_then(|end| (*end).clone()), at))
+}
+
+fn is_past(at: &str, now_ms: i64) -> bool {
+    chrono::DateTime::parse_from_rfc3339(at).is_ok_and(|at| at.timestamp_millis() <= now_ms)
+}
+
 /// 書き直すかどうかを決める時に比べる部分（取得時刻の揺れや 1% 未満の差では書き直さない）
 fn significant(status: &PcStatus) -> Value {
     json!({
@@ -276,6 +318,7 @@ fn significant(status: &PcStatus) -> Value {
             a.weekly_resets_at.as_deref().map(minute_of),
             a.session_pct.map(|p| (p / 5.0).round()),
             a.reset_credits,
+            a.reset_credits_expires_at.as_deref().map(minute_of),
             a.requires_reauth,
         ])).collect::<Vec<_>>(),
     })
@@ -290,10 +333,8 @@ fn minute_of(at: &str) -> String {
 /// アプリを起動し直すと、起動中に取った値が消え、カードが取り直すまで空になるため。
 /// 再開の時刻を過ぎた値は画面の側で 0% として扱う。
 pub fn carry_over(previous: &PcStatus, next: &mut PcStatus) {
+    let now_ms = next.updated_at;
     for account in &mut next.accounts {
-        if account.queried_at.is_some() {
-            continue;
-        }
         let Some(old) = previous
             .accounts
             .iter()
@@ -301,13 +342,38 @@ pub fn carry_over(previous: &PcStatus, next: &mut PcStatus) {
         else {
             continue;
         };
+        carry_over_reset_credits(old, account, now_ms);
+        if account.queried_at.is_some() {
+            continue;
+        }
         account.weekly_pct = old.weekly_pct;
         account.weekly_resets_at = old.weekly_resets_at.clone();
         account.session_pct = old.session_pct;
         account.session_resets_at = old.session_resets_at.clone();
-        account.reset_credits = account.reset_credits.or(old.reset_credits);
         account.queried_at = old.queried_at;
     }
+}
+
+/// リセット券だけの引き継ぎ。使用率は新しく取れても券が読めないことがあるため。
+/// 券はほかの所で使われることがあるので、取ってから 1 日・一番早い期限のどちらかまで。
+fn carry_over_reset_credits(old: &AccountUsage, account: &mut AccountUsage, now_ms: i64) {
+    let Some(at) = old.reset_credits_at.or(old.queried_at) else {
+        return;
+    };
+    let expired = old
+        .reset_credits_expires_at
+        .as_deref()
+        .is_some_and(|end| is_past(end, now_ms));
+    if account.reset_credits.is_some()
+        || old.reset_credits.is_none()
+        || expired
+        || now_ms - at > RESET_CREDITS_KEEP_MS
+    {
+        return;
+    }
+    account.reset_credits = old.reset_credits;
+    account.reset_credits_expires_at = old.reset_credits_expires_at.clone();
+    account.reset_credits_at = Some(at);
 }
 
 pub fn needs_publish(previous: Option<&PcStatus>, next: &PcStatus) -> bool {
@@ -975,25 +1041,160 @@ mod tests {
         }
     }
 
+    /// 券つきの控え（Claude Code が `.claude.json` に残す形。値は作り物）
+    fn with_resets(mut body: Value, grants: Value) -> Value {
+        body["cedar_ember"] =
+            json!({"eligible": true, "ineligible_reason": null, "grants": grants});
+        body
+    }
+
+    const END: &str = "2099-01-31T00:00:00+00:00";
+
     #[test]
     fn reset_credits_are_read_when_the_api_has_them() {
-        let mut body = usage_body(100.0, "2026-12-26T13:00:00+00:00");
-        body["some_codename"] = json!({
-            "resets_total": 3,
-            "resets_left_total": 2,
-            "valid_until": "2027-01-31T00:00:00+00:00",
-        });
-        let status = collect("pc", None, vec![account("a", None, Some((body, 1)))], 1);
-        assert_eq!(status.accounts[0].reset_credits, Some(2));
+        let read = |body: Value| {
+            let status = collect("pc", None, vec![account("a", None, Some((body, 7)))], 8);
+            let a = status.accounts[0].clone();
+            (
+                a.reset_credits,
+                a.reset_credits_expires_at,
+                a.reset_credits_at,
+            )
+        };
+        let base = || usage_body(100.0, "2026-12-26T13:00:00+00:00");
+        assert_eq!(
+            read(with_resets(
+                base(),
+                json!([{"resets_left": 2, "ends_at": END}])
+            )),
+            (Some(2), Some(END.to_string()), Some(7))
+        );
+        assert_eq!(
+            read(with_resets(
+                base(),
+                json!([{"resets_left": 0, "ends_at": END}])
+            )),
+            (Some(0), None, Some(7))
+        );
+        assert_eq!(read(base()), (None, None, None));
+    }
 
-        let mut zero = usage_body(100.0, "2026-12-26T13:00:00+00:00");
-        zero["some_codename"] = json!({"resets_total": 3, "resets_left_total": 0});
-        let status = collect("pc", None, vec![account("a", None, Some((zero, 1)))], 1);
-        assert_eq!(status.accounts[0].reset_credits, Some(0));
+    #[test]
+    fn reset_credits_survive_a_newer_usage_without_them() {
+        let body = || usage_body(80.0, "2026-12-26T13:00:00+00:00");
+        let mut live = crate::services::subscription::parse_claude_quota(&with_resets(
+            body(),
+            json!([{"resets_left": 1, "ends_at": END}]),
+        ));
+        live.queried_at = Some(50);
+        // `claude -p /usage` のキャッシュの方が新しいが、券は入っていない
+        let accounts = || vec![account("a", Some(live.clone()), Some((body(), 60)))];
+        let a = collect("pc", None, accounts(), 100).accounts[0].clone();
+        assert_eq!(
+            (a.queried_at, a.reset_credits, a.reset_credits_at),
+            (Some(60), Some(1), Some(50))
+        );
+        // 取った後に期限が過ぎた券は数えない
+        let after = chrono::DateTime::parse_from_rfc3339(END)
+            .unwrap()
+            .timestamp_millis();
+        let a = collect("pc", None, accounts(), after).accounts[0].clone();
+        assert_eq!(
+            (a.reset_credits, a.reset_credits_expires_at),
+            (Some(0), None)
+        );
+    }
 
-        let none = usage_body(100.0, "2026-12-26T13:00:00+00:00");
-        let status = collect("pc", None, vec![account("a", None, Some((none, 1)))], 1);
-        assert_eq!(status.accounts[0].reset_credits, None);
+    #[test]
+    fn reset_credits_are_carried_for_a_day_and_until_they_expire() {
+        let body = || usage_body(80.0, "2026-12-26T13:00:00+00:00");
+        let got = with_resets(body(), json!([{"resets_left": 1, "ends_at": END}]));
+        let old = collect("pc", None, vec![account("a", None, Some((got, 10)))], 10);
+        let carried = |old: &PcStatus, now: i64| {
+            let mut next = collect(
+                "pc",
+                None,
+                vec![account("a", None, Some((body(), now)))],
+                now,
+            );
+            carry_over(old, &mut next);
+            let a = next.accounts[0].clone();
+            assert_eq!(a.queried_at, Some(now));
+            (a.reset_credits, a.reset_credits_at)
+        };
+        assert_eq!(carried(&old, 1_000), (Some(1), Some(10)));
+        assert_eq!(carried(&old, 11 + RESET_CREDITS_KEEP_MS), (None, None));
+        let mut expired = old.clone();
+        expired.accounts[0].reset_credits_expires_at = Some("1970-01-01T00:00:00+00:00".into());
+        assert_eq!(carried(&expired, 1_000), (None, None));
+    }
+
+    #[test]
+    fn reset_credits_of_another_account_or_past_expiry_are_not_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".claude.json");
+        let read = |cache_owner: &str, ends_at: &str| {
+            let utilization = with_resets(
+                usage_body(40.0, "2099-01-01T00:00:00+00:00"),
+                json!([{"resets_left": 1, "ends_at": ends_at}]),
+            );
+            std::fs::write(
+                &path,
+                serde_json::to_vec(&json!({
+                    "oauthAccount": {"accountUuid": "u1", "emailAddress": "me@example.com"},
+                    "cachedUsageUtilization": {
+                        "accountUuid": cache_owner, "fetchedAtMs": 1000, "utilization": utilization,
+                    },
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let read_cached = crate::services::claude_account::usage::read_cached(&path, "u1")
+                .map(|cached| (cached.utilization, cached.fetched_at_ms));
+            // アプリに登録したアカウントと、登録していない今のログインの両方の道
+            let registered = account("u1:o1", None, read_cached);
+            let login = current_login_account(&path, "u1:o1").unwrap();
+            [registered, login]
+                .map(|local| collect("pc", None, vec![local], 2000).accounts[0].reset_credits)
+        };
+        assert_eq!(read("u1", END), [Some(1), Some(1)]);
+        // 控えが別のアカウントの物なら、枚数を出さない
+        assert_eq!(read("u2", END), [None, None]);
+        // 期限の過ぎた券は、今使える枚数に数えない
+        assert_eq!(read("u1", "2020-01-01T00:00:00+00:00"), [Some(0), Some(0)]);
+    }
+
+    #[test]
+    fn published_reset_credits_have_only_count_expiry_and_time() {
+        let body = with_resets(
+            usage_body(40.0, "2099-01-01T00:00:00+00:00"),
+            json!([{"id": "grant-id", "label": "grant label", "resets_left": 1, "ends_at": END}]),
+        );
+        let status = collect("pc", None, vec![account("a", None, Some((body, 7)))], 8);
+        let published = serde_json::to_value(&status).unwrap();
+        let usage = published["accounts"][0].as_object().unwrap();
+        let mut keys: Vec<_> = usage.keys().filter(|key| key.contains("reset")).collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            ["resetCredits", "resetCreditsAt", "resetCreditsExpiresAt"]
+        );
+        assert_eq!(usage["resetCredits"], 1);
+        assert_eq!(usage["resetCreditsExpiresAt"], END);
+        assert_eq!(usage["resetCreditsAt"], 7);
+        let text = published.to_string();
+        assert!(!text.contains("grant") && !text.contains("cedar_ember"));
+    }
+
+    #[test]
+    fn older_status_files_without_reset_expiry_still_parse() {
+        let text = r#"{"id":"a","email":null,"plan":null,"weeklyPct":null,"weeklyResetsAt":null,"sessionPct":null,"sessionResetsAt":null,"resetCredits":null,"requiresReauth":false,"queriedAt":null}"#;
+        let usage: AccountUsage = serde_json::from_str(text).unwrap();
+        assert_eq!(usage.reset_credits_expires_at, None);
+        // 取れていない時は新しい項目を書かない（前の版と同じ形）
+        assert!(!serde_json::to_string(&usage)
+            .unwrap()
+            .contains("resetCreditsExpiresAt"));
     }
 
     #[test]
@@ -1094,6 +1295,8 @@ mod tests {
                 session_pct: Some(5.0),
                 session_resets_at: None,
                 reset_credits: Some(2),
+                reset_credits_expires_at: None,
+                reset_credits_at: None,
                 requires_reauth: false,
                 queried_at: Some(100),
             },
@@ -1106,6 +1309,8 @@ mod tests {
                 session_pct: None,
                 session_resets_at: None,
                 reset_credits: None,
+                reset_credits_expires_at: None,
+                reset_credits_at: None,
                 requires_reauth: false,
                 queried_at: Some(100),
             },

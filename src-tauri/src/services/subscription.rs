@@ -75,7 +75,7 @@ pub struct SubscriptionQuota {
     pub success: bool,
     pub tiers: Vec<QuotaTier>,
     pub extra_usage: Option<ExtraUsage>,
-    /// 只有 ChatGPT 订阅（codex / codex_oauth）有；没查到时为 None，不影响额度本身
+    /// ChatGPT 订阅（codex / codex_oauth）和 Claude（BLUEISH 版）有；没查到时为 None，不影响额度本身
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reset_credits: Option<ResetCredits>,
     /// ChatGPT 订阅买的 Codex Credits 余额（额度用完后才扣）；没有、不限量或为 0 时为 None
@@ -662,7 +662,7 @@ pub(crate) fn parse_claude_quota(body: &serde_json::Value) -> SubscriptionQuota 
         success: true,
         tiers,
         extra_usage,
-        reset_credits: claude_reset_credits(body),
+        reset_credits: claude_reset_credits(body, chrono::Utc::now()),
         credits_balance: None,
         plan_name: None,
         error: None,
@@ -670,44 +670,55 @@ pub(crate) fn parse_claude_quota(body: &serde_json::Value) -> SubscriptionQuota 
     }
 }
 
-/// BLUEISH 版: Claude のリセット券（claude.ai の利用量の画面に出る「リセット」の残り）。
-/// 返りのどこに入るかは決まった名前が無いので、`resets_left_total`（残り）を持つ object を探す。
-/// 見つからなければ None（0 枚とは区別する）。期限（`valid_until` / `expires_at`）があれば添える。
-fn claude_reset_credits(body: &serde_json::Value) -> Option<ResetCredits> {
-    fn find(
-        value: &serde_json::Value,
-        depth: usize,
-    ) -> Option<&serde_json::Map<String, serde_json::Value>> {
-        if depth > 4 {
-            return None;
-        }
-        match value {
-            serde_json::Value::Object(map) => {
-                if map
-                    .get("resets_left_total")
-                    .is_some_and(serde_json::Value::is_number)
-                {
-                    return Some(map);
-                }
-                map.values().find_map(|child| find(child, depth + 1))
-            }
-            serde_json::Value::Array(items) => {
-                items.iter().find_map(|child| find(child, depth + 1))
-            }
-            _ => None,
-        }
-    }
-    let found = find(body, 0)?;
-    let left = found.get("resets_left_total")?.as_f64()?;
-    if !left.is_finite() || left < 0.0 {
+/// BLUEISH 版: Claude のリセット券（claude.ai の Settings > Usage・Claude Code の `/limit-reset`）。
+/// Claude Code が `.claude.json` に残した使用量の控えの `cedar_ember.grants[]` に、券の種類ごとの
+/// `resets_left`（残り）と `ends_at`（期限）が入る。アプリが直接聞いた返りには入らない（サーバーが
+/// Claude Code と claude.ai 以外の呼び手には返さない）。まだ始まっていない券・期限の過ぎた券は数えない。
+/// 控えに無い・対象外・形が読めない時は None（0 枚とは区別する）。
+fn claude_reset_credits(
+    body: &serde_json::Value,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<ResetCredits> {
+    /// 1 種類の券の枚数の上限（壊れた返りで大きな配列を作らない）
+    const MAX_PER_GRANT: u64 = 100;
+
+    let status = body.get("cedar_ember")?.as_object()?;
+    let grants = status.get("grants")?.as_array()?;
+    let eligible = status.get("eligible").and_then(serde_json::Value::as_bool);
+    if grants.is_empty() && eligible != Some(true) {
         return None;
     }
-    let expiry = ["valid_until", "expires_at"]
-        .iter()
-        .find_map(|key| found.get(*key).and_then(serde_json::Value::as_str))
-        .map(str::to_string);
+    let at = |grant: &serde_json::Value, key: &str| {
+        grant
+            .get(key)
+            .and_then(serde_json::Value::as_str)
+            .and_then(|at| chrono::DateTime::parse_from_rfc3339(at).ok())
+    };
+    let mut readable = grants.is_empty();
+    let mut credits = Vec::new();
+    for grant in grants {
+        let Some(left) = grant.get("resets_left").and_then(serde_json::Value::as_u64) else {
+            continue;
+        };
+        readable = true;
+        let ends_at = at(grant, "ends_at");
+        if at(grant, "starts_at").is_some_and(|start| start > now)
+            || ends_at.is_some_and(|end| end <= now)
+        {
+            continue;
+        }
+        credits.extend((0..left.min(MAX_PER_GRANT)).map(|_| ends_at));
+    }
+    if !readable {
+        return None;
+    }
+    // 期限の早い順。期限の無いものは最後
+    credits.sort_by_key(|end| (end.is_none(), *end));
     Some(ResetCredits {
-        expires_at: vec![expiry; left as usize],
+        expires_at: credits
+            .into_iter()
+            .map(|end| end.map(|end| end.to_rfc3339()))
+            .collect(),
     })
 }
 
@@ -2366,6 +2377,54 @@ mod tests {
         assert!(matches!(status, CredentialStatus::Expired));
         let (_, _, status, _) = parse_codex_credentials_json(&codex_auth_json("opaque", &just_now));
         assert!(matches!(status, CredentialStatus::Valid));
+    }
+
+    #[test]
+    fn claude_reset_credits_count_only_usable_grants() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-23T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let read = |status: serde_json::Value| {
+            claude_reset_credits(&serde_json::json!({ "cedar_ember": status }), now)
+                .map(|credits| credits.expires_at)
+        };
+        let end = |at: &str| Some(at.to_string());
+        assert_eq!(
+            read(serde_json::json!({"eligible": true, "grants": [
+                {"resets_left": 1, "starts_at": "2026-12-01T00:00:00+00:00", "ends_at": null},
+                {"resets_left": 2, "ends_at": "2027-01-10T00:00:00+00:00"},
+                {"resets_left": 1, "ends_at": "2026-12-25T00:00:00+00:00"},
+                {"resets_left": 0, "ends_at": "2026-12-24T00:00:00+00:00"},
+                {"resets_left": 1, "ends_at": "2026-12-22T00:00:00+00:00"},
+                {"resets_left": 1, "starts_at": "2026-12-24T00:00:00+00:00"},
+                {"resets_left": "broken"},
+            ]})),
+            Some(vec![
+                end("2026-12-25T00:00:00+00:00"),
+                end("2027-01-10T00:00:00+00:00"),
+                end("2027-01-10T00:00:00+00:00"),
+                None,
+            ])
+        );
+        // 0 枚と「取れていない」を分ける
+        assert_eq!(
+            read(serde_json::json!({"eligible": true, "grants": [{"resets_left": 0}]})),
+            Some(vec![])
+        );
+        assert_eq!(
+            read(serde_json::json!({"eligible": true, "grants": []})),
+            Some(vec![])
+        );
+        assert_eq!(
+            read(serde_json::json!({"eligible": false, "ineligible_reason": "x", "grants": []})),
+            None
+        );
+        assert_eq!(
+            read(serde_json::json!({"eligible": true, "grants": [{"left": 1}]})),
+            None
+        );
+        assert_eq!(read(serde_json::Value::Null), None);
+        assert!(claude_reset_credits(&serde_json::json!({}), now).is_none());
     }
 
     #[test]

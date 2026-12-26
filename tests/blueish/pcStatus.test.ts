@@ -73,11 +73,11 @@ function board(): PcStatusBoard {
 }
 
 describe("buildAccountRows", () => {
-  it("使える → 上限（早く戻る順）→ 不明の順に並べ、PC をまとめる", () => {
+  it("この PC で使用中 → 使える → 上限 → 不明の順に並べ、PC をまとめる", () => {
     const rows = buildAccountRows(board(), NOW);
     expect(rows.map((r) => [r.id, r.state])).toEqual([
-      ["c:1", "available"],
       ["a:1", "available"],
+      ["c:1", "available"],
       ["b:1", "limited"],
       ["d:1", "unknown"],
     ]);
@@ -93,6 +93,98 @@ describe("buildAccountRows", () => {
     expect(c.weeklyResetPassed).toBe(true);
     expect(rows.find((r) => r.id === "d:1")!.label).toBe("Claude (d:1)");
     expect(rows.find((r) => r.id === "a:1")!.resetCredits).toBeNull();
+  });
+});
+
+describe("基本の並び順", () => {
+  const usage = (id: string, weeklyPct: number | null, resets?: string) => ({
+    id: `${id}:1`,
+    email: `${id}@example.com`,
+    weeklyPct,
+    weeklyResetsAt: resets ?? "2026-12-26T13:00:00+00:00",
+    requiresReauth: false,
+    queriedAt: NOW,
+  });
+  const pc = (name: string, currentAccount: string | null = null) => ({
+    pc: name,
+    updatedAt: NOW - 60_000,
+    appVersion: "4.0.59",
+    currentAccount,
+    accounts: [] as ReturnType<typeof usage>[],
+  });
+
+  it("アカウント: 使用中 → 空き（使用率の低い順）→ ほかの PC が使用中 → 上限（早い順・時刻不明は後）→ 不明", () => {
+    const me = pc("desk", "current:1");
+    me.accounts = [
+      usage("unknown", null),
+      { ...usage("full-notime", 100), weeklyResetsAt: null as never },
+      usage("full-late", 100, "2026-12-25T00:00:00Z"),
+      usage("full-soon", 97, "2026-12-21T00:00:00Z"),
+      usage("shared-high", 40),
+      usage("shared-low", 1),
+      usage("free-high", 80),
+      usage("free-low", 10),
+      usage("current", 100, "2026-12-26T00:00:00Z"),
+    ];
+    const rows = buildAccountRows(
+      {
+        thisPc: "desk",
+        repo: "owner/status",
+        published: false,
+        pcs: [me, pc("n1", "shared-high:1"), pc("n2", "shared-low:1")],
+      },
+      NOW,
+    );
+    expect(rows.map((r) => r.id.split(":")[0])).toEqual([
+      "current",
+      "free-low",
+      "free-high",
+      "shared-low",
+      "shared-high",
+      "full-soon",
+      "full-late",
+      "full-notime",
+      "unknown",
+    ]);
+  });
+
+  it("PC: この PC → 表示名の順（数字は数として）→ アプリ未導入 → 止まっているかも。オフラインの PC は動かさない", () => {
+    const old = NOW - 5 * 3_600_000;
+    const rows = buildPcRows(
+      {
+        thisPc: "note2",
+        repo: "owner/status",
+        published: false,
+        pcs: [
+          { ...pc("aaa-stopped"), updatedAt: old },
+          pc("note10"),
+          pc("zzz"),
+          { ...pc("note3"), updatedAt: old },
+          pc("note2"),
+          pc("note1"),
+        ],
+        tailnet: [
+          { name: "bare", displayName: "Bare", online: true, isSelf: false },
+          {
+            name: "note3",
+            displayName: "Note 3",
+            online: false,
+            isSelf: false,
+          },
+        ],
+        labels: { zzz: "bench" },
+      },
+      NOW,
+    );
+    expect(rows.map((r) => r.label ?? r.pc)).toEqual([
+      "note2",
+      "bench",
+      "note1",
+      "note3",
+      "note10",
+      "bare",
+      "aaa-stopped",
+    ]);
   });
 });
 
@@ -140,7 +232,9 @@ describe("Tailscale とラベル", () => {
       label: "サブ1",
       labelKey: "macbook-sub-note1",
     });
-    expect(rows.indexOf(sub)).toBe(rows.length - 1);
+    // アプリの無い PC は、動いている PC の後・止まっているかもしれない PC（macbook）の前
+    expect(rows.indexOf(sub)).toBe(rows.length - 2);
+    expect(rows[rows.length - 1].pc).toBe("macbook");
   });
 
   it("カードに出す PC はラベルで、この PC を先に", () => {
@@ -217,5 +311,33 @@ describe("time", () => {
     expect(nearly.availableAt).toBe(b.pcs[0].accounts[0].weeklyResetsAt);
     const full = rows.find((row) => row.id === "b:1")!;
     expect(full.nearlyLimited).toBe(false);
+  });
+
+  it("リセット券は、使用率の新しい PC が読めていなくても、券を読めた PC の新しい値を使う", () => {
+    const b = board();
+    const mine = b.pcs[0].accounts[1];
+    mine.resetCreditsExpiresAt = "2026-12-25T07:59:00+00:00";
+    mine.resetCreditsAt = NOW - 3_600_000;
+    // 前の版の PC: 使用率は新しいが、券は null
+    b.pcs[1].accounts[0].queriedAt = NOW;
+    const row = buildAccountRows(b, NOW).find((r) => r.id === "b:1")!;
+    expect(row.source).toBe("macbook");
+    expect(row.resetCredits).toBe(2);
+    expect(row.resetCreditsExpiresAt).toBe("2026-12-25T07:59:00+00:00");
+    const pc = buildPcRows(b, NOW).find((r) => r.pc === "macbook")!;
+    expect(pc.resetCredits).toBe(2);
+    // 期限が過ぎた値は出さない
+    const later = Date.parse("2026-12-26T00:00:00Z");
+    expect(
+      buildAccountRows(b, later).find((r) => r.id === "b:1")!.resetCredits,
+    ).toBeNull();
+  });
+
+  it("リセット券の 0 枚と、取れていないを分ける", () => {
+    const b = board();
+    b.pcs[0].accounts[0].resetCredits = 0;
+    const rows = buildAccountRows(b, NOW);
+    expect(rows.find((r) => r.id === "a:1")!.resetCredits).toBe(0);
+    expect(rows.find((r) => r.id === "c:1")!.resetCredits).toBeNull();
   });
 });

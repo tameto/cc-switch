@@ -2,6 +2,7 @@
  * BLUEISH 版: 全 PC の Claude Code の状況（Rust の `pc_status_sync`）と、画面に出す形への組み替え。
  */
 import { invoke } from "@tauri-apps/api/core";
+import { compareNames } from "./names";
 import { isPast } from "./time";
 
 export interface AccountUsage {
@@ -15,6 +16,10 @@ export interface AccountUsage {
   sessionResetsAt?: string | null;
   /** リセット券の残り。null は取れていない（0 枚とは別） */
   resetCredits?: number | null;
+  /** リセット券のうち一番早い期限。前の版の PC の書き出しには無い */
+  resetCreditsExpiresAt?: string | null;
+  /** リセット券を取った時刻（使用率の取得とは別） */
+  resetCreditsAt?: number | null;
   requiresReauth: boolean;
   queriedAt?: number | null;
 }
@@ -58,9 +63,12 @@ export const pcStatusApi = {
   /** 空のラベルで外す。全 PC の共有に書く */
   setLabel: (pc: string, label: string): Promise<Record<string, string>> =>
     invoke("pc_status_set_label", { pc, label }),
+  /** 長く更新の無い PC を外す（全 PC の一覧から消える）。updatedAt から書き直されていれば断る */
+  remove: (pc: string, updatedAt: number): Promise<void> =>
+    invoke("pc_status_remove", { pc, updatedAt }),
 };
 
-/** 書き出しが止まっているとみなす時間（各 PC は変化が無くても 30 分ごとに書く） */
+/** 書き出しが止まっているとみなす時間（各 PC は変化が無くても 30 分ごとに書く。Rust の `STALE_MS` と同じ） */
 export const STALE_AFTER_MS = 90 * 60 * 1000;
 
 export type AccountState = "available" | "limited" | "unknown";
@@ -71,6 +79,8 @@ export const NEARLY_LIMITED_AT_PCT = 95;
 export interface AccountRow {
   id: string;
   label: string;
+  /** 分からない時は null（label は代わりの名前になる） */
+  email?: string | null;
   plan?: string | null;
   /** 今このアカウントでログインしている PC */
   usedBy: string[];
@@ -85,6 +95,8 @@ export interface AccountRow {
   sessionPct: number | null;
   sessionResetsAt: string | null;
   resetCredits: number | null;
+  /** リセット券のうち一番早い期限 */
+  resetCreditsExpiresAt?: string | null;
   queriedAt: number | null;
   /** 使用率を取った PC */
   source: string | null;
@@ -107,6 +119,33 @@ function effective(
   if (pct == null || !Number.isFinite(pct)) return { pct: null, passed: false };
   if (isPast(resetsAt, now)) return { pct: 0, passed: true };
   return { pct, passed: false };
+}
+
+/**
+ * リセット券は、券を読めた PC のうち一番新しく取った値を使う。
+ * 使用率の新しい PC（前の版など）が券を読めていないことがあるため、使用率とは別に選ぶ。
+ */
+function latestResetCredits(
+  board: PcStatusBoard,
+  id: string,
+  now: number,
+): { left: number | null; expiresAt: string | null } {
+  const at = (usage: AccountUsage) =>
+    usage.resetCreditsAt ?? usage.queriedAt ?? 0;
+  let best: AccountUsage | null = null;
+  for (const pc of board.pcs) {
+    for (const usage of pc.accounts) {
+      if (usage.id !== id || usage.resetCredits == null) continue;
+      if (!best || at(usage) > at(best)) best = usage;
+    }
+  }
+  // 一番早い期限が過ぎた値は、残りが何枚か分からない
+  if (!best || isPast(best.resetCreditsExpiresAt, now))
+    return { left: null, expiresAt: null };
+  return {
+    left: best.resetCredits ?? null,
+    expiresAt: best.resetCreditsExpiresAt ?? null,
+  };
 }
 
 /** PC ごとの一覧をアカウントごとに組み替える。同じアカウントは一番新しく取った使用率を使う。 */
@@ -151,6 +190,7 @@ export function buildAccountRows(
   for (const [id, { usage, pc }] of latest) {
     const weekly = effective(usage.weeklyPct, usage.weeklyResetsAt, now);
     const session = effective(usage.sessionPct, usage.sessionResetsAt, now);
+    const resets = latestResetCredits(board, id, now);
     let state: AccountState = "unknown";
     let availableAt: string | null = null;
     let nearlyLimited = false;
@@ -170,6 +210,7 @@ export function buildAccountRows(
     rows.push({
       id,
       label: accountLabel(id, usage.email),
+      email: usage.email || null,
       plan: usage.plan,
       usedBy: [...(usedBy.get(id) ?? [])].sort(),
       registeredOn: [...(registered.get(id) ?? [])].sort(),
@@ -179,7 +220,8 @@ export function buildAccountRows(
       weeklyResetPassed: weekly.passed,
       sessionPct: session.pct,
       sessionResetsAt: session.passed ? null : (usage.sessionResetsAt ?? null),
-      resetCredits: usage.resetCredits ?? null,
+      resetCredits: resets.left,
+      resetCreditsExpiresAt: resets.expiresAt,
       queriedAt: usage.queriedAt ?? null,
       source: pc,
       state,
@@ -188,23 +230,29 @@ export function buildAccountRows(
     });
   }
 
-  // 使える → 上限（早く戻る順）→ 不明。使える同士は空きの多い順
-  const order: Record<AccountState, number> = {
-    available: 0,
-    limited: 1,
-    unknown: 2,
+  // 切り替え先を探す順: この PC で使用中 → 使えて空いている → 使えるがほかの PC が使用中
+  // → 上限（早く戻る順）→ 不明。使える同士は週の使用率の低い順
+  const current = board.pcs.find(
+    (pc) => pc.pc === board.thisPc,
+  )?.currentAccount;
+  const rank = (row: AccountRow) => {
+    if (row.id === current) return 0;
+    if (row.state === "available") return row.usedBy.length === 0 ? 1 : 2;
+    return row.state === "limited" ? 3 : 4;
   };
-  rows.sort((a, b) => {
-    if (order[a.state] !== order[b.state])
-      return order[a.state] - order[b.state];
-    if (a.state === "available") return (a.weeklyPct ?? 0) - (b.weeklyPct ?? 0);
-    if (a.state === "limited") {
-      return (
-        Date.parse(a.availableAt ?? "") - Date.parse(b.availableAt ?? "") || 0
-      );
-    }
-    return a.label.localeCompare(b.label);
-  });
+  // 再開の時刻が分からない上限は、上限の中の最後
+  const resumesAt = (row: AccountRow) => {
+    const at = Date.parse(row.availableAt ?? "");
+    return Number.isNaN(at) ? Number.MAX_SAFE_INTEGER : at;
+  };
+  rows.sort(
+    (a, b) =>
+      rank(a) - rank(b) ||
+      (a.state === "limited"
+        ? resumesAt(a) - resumesAt(b)
+        : (a.weeklyPct ?? 0) - (b.weeklyPct ?? 0)) ||
+      compareNames(a.label, b.label),
+  );
   return rows;
 }
 
@@ -227,7 +275,18 @@ export interface PcRow {
   currentAccount: string | null;
   currentLabel: string | null;
   current: AccountUsage | null;
+  /** 使用中のアカウントのリセット券（全 PC の分から） */
+  resetCredits?: number | null;
+  resetCreditsExpiresAt?: string | null;
   accountCount: number;
+}
+
+/**
+ * 書き出しが止まっているのに、オフラインとも分からない（アプリが止まっているかも）。
+ * オフラインと分かっている PC は、ノートを閉じただけなので含めない
+ */
+export function appSeemsStopped(row: PcRow): boolean {
+  return row.stale && row.online !== false;
 }
 
 function sameName(a: string | null | undefined, b: string | null | undefined) {
@@ -310,6 +369,9 @@ export function buildPcRows(board: PcStatusBoard, now = Date.now()): PcRow[] {
     const labels = board.labels ?? {};
     const labelKey = node?.name ?? pc.pc;
     const current = findAccount(board, pc.currentAccount, pc.pc);
+    const resets = pc.currentAccount
+      ? latestResetCredits(board, pc.currentAccount, now)
+      : null;
     return {
       pc: pc.pc,
       labelKey,
@@ -327,6 +389,8 @@ export function buildPcRows(board: PcStatusBoard, now = Date.now()): PcRow[] {
         ? accountLabel(pc.currentAccount, current?.email)
         : null,
       current,
+      resetCredits: resets?.left ?? null,
+      resetCreditsExpiresAt: resets?.expiresAt ?? null,
       accountCount: pc.accounts.length,
     };
   });
@@ -349,10 +413,16 @@ export function buildPcRows(board: PcStatusBoard, now = Date.now()): PcRow[] {
       accountCount: 0,
     });
   }
+  // いつ見ても同じ場所にあるように名前の順。アプリの無い PC と、止まっているらしい PC は後ろ
+  const rank = (row: PcRow) => {
+    if (row.isThisPc) return 0;
+    if (appSeemsStopped(row)) return 3;
+    return row.noApp ? 2 : 1;
+  };
   return rows.sort(
     (a, b) =>
-      Number(b.isThisPc) - Number(a.isThisPc) ||
-      Number(a.noApp) - Number(b.noApp) ||
-      a.pc.localeCompare(b.pc),
+      rank(a) - rank(b) ||
+      compareNames(a.label ?? a.pc, b.label ?? b.pc) ||
+      (b.updatedAt ?? 0) - (a.updatedAt ?? 0),
   );
 }

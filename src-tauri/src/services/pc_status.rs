@@ -25,8 +25,14 @@ pub const DEFAULT_STATUS_REPO: &str = "tameto/cc-switch-status";
 const STATUS_DIR: &str = "pcs";
 /// 中身が変わらなくても、これだけ経ったら書き直す（「この PC は動いている」の印）。
 const HEARTBEAT_MS: i64 = 30 * 60 * 1000;
+/// これだけ書き出しが無ければ止まっているとみなす（画面の `STALE_AFTER_MS` と同じ）。
+/// 動いている PC の状況を消さないよう、これより新しい file は消さない。
+const STALE_MS: i64 = 90 * 60 * 1000;
 const GH_TIMEOUT: Duration = Duration::from_secs(25);
 const CONFIG_FILE: &str = "blueish.json";
+
+/// 新しく読めないリセット券を、前の書き出しから引き継ぐ長さ
+const RESET_CREDITS_KEEP_MS: i64 = 24 * 60 * 60 * 1000;
 
 /// `~/.cc-switch/blueish.json`
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -54,6 +60,12 @@ pub struct AccountUsage {
     pub session_resets_at: Option<String>,
     /// リセット券の残り。None は「取れていない」（0 枚とは別）
     pub reset_credits: Option<usize>,
+    /// リセット券のうち一番早い期限（ISO 8601）。前の版の書き出しには無い
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_credits_expires_at: Option<String>,
+    /// リセット券を取った時刻（Unix ミリ秒）。使用率だけ新しく取れることがあるので別に持つ
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_credits_at: Option<i64>,
     pub requires_reauth: bool,
     /// 使用率を取った時刻（Unix ミリ秒）
     pub queried_at: Option<i64>,
@@ -220,6 +232,16 @@ pub fn collect(
                     *at,
                 )
             });
+            let reset = newest_reset_credits(
+                [
+                    account
+                        .live_quota
+                        .as_ref()
+                        .map(|q| (q, q.queried_at.unwrap_or(0))),
+                    from_cache.as_ref().map(|(q, at)| (q, *at)),
+                ],
+                now_ms,
+            );
             let (quota, queried_at) = match (account.live_quota, from_cache) {
                 (Some(live), Some((cached, cached_at)))
                     if cached_at > live.queried_at.unwrap_or(0) =>
@@ -243,10 +265,9 @@ pub fn collect(
                 weekly_resets_at: weekly.and_then(|t| t.resets_at.clone()),
                 session_pct: session.map(|t| t.utilization),
                 session_resets_at: session.and_then(|t| t.resets_at.clone()),
-                reset_credits: quota
-                    .as_ref()
-                    .and_then(|q| q.reset_credits.as_ref())
-                    .map(|credits| credits.expires_at.len()),
+                reset_credits: reset.as_ref().map(|(left, _, _)| *left),
+                reset_credits_expires_at: reset.as_ref().and_then(|(_, first, _)| first.clone()),
+                reset_credits_at: reset.map(|(_, _, at)| at),
                 requires_reauth: account.requires_reauth,
                 queried_at,
             }
@@ -263,6 +284,30 @@ pub fn collect(
     }
 }
 
+/// リセット券の（残り・一番早い期限・取った時刻）。アプリが取った分と Claude Code のキャッシュの
+/// うち、券が読めた新しい方を使う（使用率の新しい方に券が入っているとは限らない）。
+/// 取った後に期限の過ぎた券は数えない。
+fn newest_reset_credits(
+    sources: [Option<(&SubscriptionQuota, i64)>; 2],
+    now_ms: i64,
+) -> Option<(usize, Option<String>, i64)> {
+    let (credits, at) = sources
+        .into_iter()
+        .flatten()
+        .filter_map(|(quota, at)| quota.reset_credits.as_ref().map(|credits| (credits, at)))
+        .max_by_key(|(_, at)| *at)?;
+    let left: Vec<_> = credits
+        .expires_at
+        .iter()
+        .filter(|end| !end.as_deref().is_some_and(|end| is_past(end, now_ms)))
+        .collect();
+    Some((left.len(), left.first().and_then(|end| (*end).clone()), at))
+}
+
+fn is_past(at: &str, now_ms: i64) -> bool {
+    chrono::DateTime::parse_from_rfc3339(at).is_ok_and(|at| at.timestamp_millis() <= now_ms)
+}
+
 /// 書き直すかどうかを決める時に比べる部分（取得時刻の揺れや 1% 未満の差では書き直さない）
 fn significant(status: &PcStatus) -> Value {
     json!({
@@ -276,6 +321,7 @@ fn significant(status: &PcStatus) -> Value {
             a.weekly_resets_at.as_deref().map(minute_of),
             a.session_pct.map(|p| (p / 5.0).round()),
             a.reset_credits,
+            a.reset_credits_expires_at.as_deref().map(minute_of),
             a.requires_reauth,
         ])).collect::<Vec<_>>(),
     })
@@ -290,10 +336,8 @@ fn minute_of(at: &str) -> String {
 /// アプリを起動し直すと、起動中に取った値が消え、カードが取り直すまで空になるため。
 /// 再開の時刻を過ぎた値は画面の側で 0% として扱う。
 pub fn carry_over(previous: &PcStatus, next: &mut PcStatus) {
+    let now_ms = next.updated_at;
     for account in &mut next.accounts {
-        if account.queried_at.is_some() {
-            continue;
-        }
         let Some(old) = previous
             .accounts
             .iter()
@@ -301,13 +345,38 @@ pub fn carry_over(previous: &PcStatus, next: &mut PcStatus) {
         else {
             continue;
         };
+        carry_over_reset_credits(old, account, now_ms);
+        if account.queried_at.is_some() {
+            continue;
+        }
         account.weekly_pct = old.weekly_pct;
         account.weekly_resets_at = old.weekly_resets_at.clone();
         account.session_pct = old.session_pct;
         account.session_resets_at = old.session_resets_at.clone();
-        account.reset_credits = account.reset_credits.or(old.reset_credits);
         account.queried_at = old.queried_at;
     }
+}
+
+/// リセット券だけの引き継ぎ。使用率は新しく取れても券が読めないことがあるため。
+/// 券はほかの所で使われることがあるので、取ってから 1 日・一番早い期限のどちらかまで。
+fn carry_over_reset_credits(old: &AccountUsage, account: &mut AccountUsage, now_ms: i64) {
+    let Some(at) = old.reset_credits_at.or(old.queried_at) else {
+        return;
+    };
+    let expired = old
+        .reset_credits_expires_at
+        .as_deref()
+        .is_some_and(|end| is_past(end, now_ms));
+    if account.reset_credits.is_some()
+        || old.reset_credits.is_none()
+        || expired
+        || now_ms - at > RESET_CREDITS_KEEP_MS
+    {
+        return;
+    }
+    account.reset_credits = old.reset_credits;
+    account.reset_credits_expires_at = old.reset_credits_expires_at.clone();
+    account.reset_credits_at = Some(at);
 }
 
 pub fn needs_publish(previous: Option<&PcStatus>, next: &PcStatus) -> bool {
@@ -418,9 +487,12 @@ fn split_repo(repo: &str) -> Result<(&str, &str), String> {
         .ok_or_else(|| format!("statusRepo は owner/name の形で書いてください: {repo}"))
 }
 
-/// 全 PC の JSON を 1 回の GraphQL で読む。返りは (状況, file 名, blob の sha)。
+/// (状況, file 名, blob の sha)
+type RemotePc = (PcStatus, String, String);
+
+/// 全 PC の JSON を 1 回の GraphQL で読む。
 struct Remote {
-    pcs: Vec<(PcStatus, String, String)>,
+    pcs: Vec<RemotePc>,
     labels: BTreeMap<String, String>,
 }
 
@@ -673,6 +745,149 @@ fn publish(
     Ok(())
 }
 
+// ── 古い状況を消す ─────────────────────────────────────────────
+
+/// `pcs/<file>` を 1 つ消す。読んだ時の sha を渡すので、その後に書き直されていれば GitHub が断る
+fn delete_file(
+    gh: &Path,
+    repo: &str,
+    file: &str,
+    sha: &str,
+    message: &str,
+) -> Result<CliOutput, String> {
+    let body = serde_json::to_vec(&json!({"message": message, "sha": sha}))
+        .map_err(|error| error.to_string())?;
+    run_cli(
+        gh,
+        &[
+            "api",
+            "-X",
+            "DELETE",
+            &format!("repos/{repo}/contents/{STATUS_DIR}/{file}"),
+            "--input",
+            "-",
+            "--silent",
+        ],
+        Some(&body),
+    )
+}
+
+/// 名前を替える前にこの PC が書いた file か。次を全部満たす時だけ true:
+/// Tailscale の名前がこの PC と同じ・file 名が違う・この PC の今の状況より古い・書き出しが止まっている
+fn is_superseded(old: &PcStatus, old_file: &str, mine: &PcStatus, my_file: &str) -> bool {
+    let name = |status: &PcStatus| {
+        status
+            .tailnet_name
+            .as_deref()
+            .map(|name| name.trim().to_ascii_lowercase())
+            .filter(|name| !name.is_empty())
+    };
+    name(mine).is_some()
+        && name(mine) == name(old)
+        && old_file != my_file
+        && old.updated_at < mine.updated_at
+        && mine.updated_at - old.updated_at > STALE_MS
+}
+
+/// PC の名前を替えると新しい file に書き始め、前の名前の file が残って同じ PC が 2 行になる。
+/// 自分の前の file だけを消し、消せた分を一覧からも除く。消せなければ次に書き出した時にまた試す
+fn remove_superseded(
+    gh: &Path,
+    repo: &str,
+    mine: &PcStatus,
+    my_file: &str,
+    pcs: &mut Vec<RemotePc>,
+) {
+    pcs.retain(|(old, file, sha)| {
+        if !is_superseded(old, file, mine, my_file) {
+            return true;
+        }
+        let message = format!("remove: {}（{} に名前を替えた）", old.pc, mine.pc);
+        match delete_file(gh, repo, file, sha, &message) {
+            Ok(out) if out.ok => {
+                log::info!("[PcStatus] 名前を替える前の状況を消しました: {STATUS_DIR}/{file}");
+                false
+            }
+            Ok(out) => {
+                log::warn!(
+                    "[PcStatus] {STATUS_DIR}/{file} を消せません: {}",
+                    out.stderr
+                );
+                true
+            }
+            Err(error) => {
+                log::warn!("[PcStatus] {STATUS_DIR}/{file} を消せません: {error}");
+                true
+            }
+        }
+    });
+}
+
+/// 一覧から外す file を選ぶ。None はもう無い（ほかの PC が先に外した）。
+/// `updated_at` は画面で見ていた最終更新。それから書き直されていれば断る
+fn pick_removal<'a>(
+    pcs: &'a [RemotePc],
+    pc: &str,
+    updated_at: i64,
+    my_file: &str,
+    now_ms: i64,
+) -> Result<Option<&'a RemotePc>, String> {
+    let Some(found) = pcs.iter().find(|(status, _, _)| status.pc == pc) else {
+        return Ok(None);
+    };
+    let (status, file, _) = found;
+    if file == my_file {
+        return Err("この PC は一覧から外せません".to_string());
+    }
+    if status.updated_at != updated_at || now_ms - status.updated_at <= STALE_MS {
+        return Err(format!(
+            "{pc} の状況が新しくなっていたので、外しませんでした"
+        ));
+    }
+    Ok(Some(found))
+}
+
+fn remove_with(
+    gh: &Path,
+    repo: &str,
+    my_file: &str,
+    pc: &str,
+    updated_at: i64,
+    now_ms: i64,
+) -> Result<(), String> {
+    let mut last_error = String::new();
+    for _ in 0..2 {
+        let remote = fetch_all(gh, repo)?;
+        let Some((_, file, sha)) = pick_removal(&remote.pcs, pc, updated_at, my_file, now_ms)?
+        else {
+            return Ok(());
+        };
+        let out = delete_file(gh, repo, file, sha, &format!("remove: {pc}"))?;
+        if out.ok {
+            log::info!("[PcStatus] 一覧から外しました: {STATUS_DIR}/{file}");
+            return Ok(());
+        }
+        // ほかの PC が同時に書いた等: 読み直し、外してよいかも確かめ直して 1 回だけやり直す
+        last_error = out.stderr;
+    }
+    Err(gh_error("一覧から外す操作", &last_error))
+}
+
+/// 長く更新の無い PC を一覧から外す（共有 repo のその PC の file を消す）。
+/// その PC のアプリがまた動けば、書き直されて一覧に戻る
+pub fn remove_pc(
+    config: &LocalConfig,
+    pc: &str,
+    updated_at: i64,
+    now_ms: i64,
+) -> Result<(), String> {
+    let gh = gh_path().ok_or_else(|| {
+        "gh が見つかりません。brew install gh と gh auth login を行ってください".to_string()
+    })?;
+    let my_file = file_name_for(&pc_name(config));
+    remove_with(&gh, &status_repo(config), &my_file, pc, updated_at, now_ms)
+}
+
 fn gh_error(what: &str, stderr: &str) -> String {
     let first = stderr.lines().next().unwrap_or("").trim();
     if stderr.contains("auth login") || stderr.contains("not logged") {
@@ -814,7 +1029,7 @@ pub fn sync(config: &LocalConfig, mut mine: PcStatus, tailnet: Vec<TailnetPc>) -
         );
         return board;
     };
-    let remote = match fetch_all(&gh, &repo) {
+    let mut remote = match fetch_all(&gh, &repo) {
         Ok(remote) => remote,
         Err(error) => {
             board.pcs = vec![mine];
@@ -839,6 +1054,10 @@ pub fn sync(config: &LocalConfig, mut mine: PcStatus, tailnet: Vec<TailnetPc>) -
             Ok(()) => board.published = true,
             Err(e) => board.error = Some(e),
         }
+    }
+    // 今の名前で書けた時だけ、前の名前の分を片付ける（書けないまま消すと一覧から居なくなる）
+    if board.published {
+        remove_superseded(&gh, &repo, &mine, &file, &mut remote.pcs);
     }
     let mut pcs: Vec<PcStatus> = remote
         .pcs
@@ -975,25 +1194,160 @@ mod tests {
         }
     }
 
+    /// 券つきの控え（Claude Code が `.claude.json` に残す形。値は作り物）
+    fn with_resets(mut body: Value, grants: Value) -> Value {
+        body["cedar_ember"] =
+            json!({"eligible": true, "ineligible_reason": null, "grants": grants});
+        body
+    }
+
+    const END: &str = "2099-01-31T00:00:00+00:00";
+
     #[test]
     fn reset_credits_are_read_when_the_api_has_them() {
-        let mut body = usage_body(100.0, "2026-12-26T13:00:00+00:00");
-        body["some_codename"] = json!({
-            "resets_total": 3,
-            "resets_left_total": 2,
-            "valid_until": "2027-01-31T00:00:00+00:00",
-        });
-        let status = collect("pc", None, vec![account("a", None, Some((body, 1)))], 1);
-        assert_eq!(status.accounts[0].reset_credits, Some(2));
+        let read = |body: Value| {
+            let status = collect("pc", None, vec![account("a", None, Some((body, 7)))], 8);
+            let a = status.accounts[0].clone();
+            (
+                a.reset_credits,
+                a.reset_credits_expires_at,
+                a.reset_credits_at,
+            )
+        };
+        let base = || usage_body(100.0, "2026-12-26T13:00:00+00:00");
+        assert_eq!(
+            read(with_resets(
+                base(),
+                json!([{"resets_left": 2, "ends_at": END}])
+            )),
+            (Some(2), Some(END.to_string()), Some(7))
+        );
+        assert_eq!(
+            read(with_resets(
+                base(),
+                json!([{"resets_left": 0, "ends_at": END}])
+            )),
+            (Some(0), None, Some(7))
+        );
+        assert_eq!(read(base()), (None, None, None));
+    }
 
-        let mut zero = usage_body(100.0, "2026-12-26T13:00:00+00:00");
-        zero["some_codename"] = json!({"resets_total": 3, "resets_left_total": 0});
-        let status = collect("pc", None, vec![account("a", None, Some((zero, 1)))], 1);
-        assert_eq!(status.accounts[0].reset_credits, Some(0));
+    #[test]
+    fn reset_credits_survive_a_newer_usage_without_them() {
+        let body = || usage_body(80.0, "2026-12-26T13:00:00+00:00");
+        let mut live = crate::services::subscription::parse_claude_quota(&with_resets(
+            body(),
+            json!([{"resets_left": 1, "ends_at": END}]),
+        ));
+        live.queried_at = Some(50);
+        // `claude -p /usage` のキャッシュの方が新しいが、券は入っていない
+        let accounts = || vec![account("a", Some(live.clone()), Some((body(), 60)))];
+        let a = collect("pc", None, accounts(), 100).accounts[0].clone();
+        assert_eq!(
+            (a.queried_at, a.reset_credits, a.reset_credits_at),
+            (Some(60), Some(1), Some(50))
+        );
+        // 取った後に期限が過ぎた券は数えない
+        let after = chrono::DateTime::parse_from_rfc3339(END)
+            .unwrap()
+            .timestamp_millis();
+        let a = collect("pc", None, accounts(), after).accounts[0].clone();
+        assert_eq!(
+            (a.reset_credits, a.reset_credits_expires_at),
+            (Some(0), None)
+        );
+    }
 
-        let none = usage_body(100.0, "2026-12-26T13:00:00+00:00");
-        let status = collect("pc", None, vec![account("a", None, Some((none, 1)))], 1);
-        assert_eq!(status.accounts[0].reset_credits, None);
+    #[test]
+    fn reset_credits_are_carried_for_a_day_and_until_they_expire() {
+        let body = || usage_body(80.0, "2026-12-26T13:00:00+00:00");
+        let got = with_resets(body(), json!([{"resets_left": 1, "ends_at": END}]));
+        let old = collect("pc", None, vec![account("a", None, Some((got, 10)))], 10);
+        let carried = |old: &PcStatus, now: i64| {
+            let mut next = collect(
+                "pc",
+                None,
+                vec![account("a", None, Some((body(), now)))],
+                now,
+            );
+            carry_over(old, &mut next);
+            let a = next.accounts[0].clone();
+            assert_eq!(a.queried_at, Some(now));
+            (a.reset_credits, a.reset_credits_at)
+        };
+        assert_eq!(carried(&old, 1_000), (Some(1), Some(10)));
+        assert_eq!(carried(&old, 11 + RESET_CREDITS_KEEP_MS), (None, None));
+        let mut expired = old.clone();
+        expired.accounts[0].reset_credits_expires_at = Some("1970-01-01T00:00:00+00:00".into());
+        assert_eq!(carried(&expired, 1_000), (None, None));
+    }
+
+    #[test]
+    fn reset_credits_of_another_account_or_past_expiry_are_not_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".claude.json");
+        let read = |cache_owner: &str, ends_at: &str| {
+            let utilization = with_resets(
+                usage_body(40.0, "2099-01-01T00:00:00+00:00"),
+                json!([{"resets_left": 1, "ends_at": ends_at}]),
+            );
+            std::fs::write(
+                &path,
+                serde_json::to_vec(&json!({
+                    "oauthAccount": {"accountUuid": "u1", "emailAddress": "me@example.com"},
+                    "cachedUsageUtilization": {
+                        "accountUuid": cache_owner, "fetchedAtMs": 1000, "utilization": utilization,
+                    },
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let read_cached = crate::services::claude_account::usage::read_cached(&path, "u1")
+                .map(|cached| (cached.utilization, cached.fetched_at_ms));
+            // アプリに登録したアカウントと、登録していない今のログインの両方の道
+            let registered = account("u1:o1", None, read_cached);
+            let login = current_login_account(&path, "u1:o1").unwrap();
+            [registered, login]
+                .map(|local| collect("pc", None, vec![local], 2000).accounts[0].reset_credits)
+        };
+        assert_eq!(read("u1", END), [Some(1), Some(1)]);
+        // 控えが別のアカウントの物なら、枚数を出さない
+        assert_eq!(read("u2", END), [None, None]);
+        // 期限の過ぎた券は、今使える枚数に数えない
+        assert_eq!(read("u1", "2020-01-01T00:00:00+00:00"), [Some(0), Some(0)]);
+    }
+
+    #[test]
+    fn published_reset_credits_have_only_count_expiry_and_time() {
+        let body = with_resets(
+            usage_body(40.0, "2099-01-01T00:00:00+00:00"),
+            json!([{"id": "grant-id", "label": "grant label", "resets_left": 1, "ends_at": END}]),
+        );
+        let status = collect("pc", None, vec![account("a", None, Some((body, 7)))], 8);
+        let published = serde_json::to_value(&status).unwrap();
+        let usage = published["accounts"][0].as_object().unwrap();
+        let mut keys: Vec<_> = usage.keys().filter(|key| key.contains("reset")).collect();
+        keys.sort();
+        assert_eq!(
+            keys,
+            ["resetCredits", "resetCreditsAt", "resetCreditsExpiresAt"]
+        );
+        assert_eq!(usage["resetCredits"], 1);
+        assert_eq!(usage["resetCreditsExpiresAt"], END);
+        assert_eq!(usage["resetCreditsAt"], 7);
+        let text = published.to_string();
+        assert!(!text.contains("grant") && !text.contains("cedar_ember"));
+    }
+
+    #[test]
+    fn older_status_files_without_reset_expiry_still_parse() {
+        let text = r#"{"id":"a","email":null,"plan":null,"weeklyPct":null,"weeklyResetsAt":null,"sessionPct":null,"sessionResetsAt":null,"resetCredits":null,"requiresReauth":false,"queriedAt":null}"#;
+        let usage: AccountUsage = serde_json::from_str(text).unwrap();
+        assert_eq!(usage.reset_credits_expires_at, None);
+        // 取れていない時は新しい項目を書かない（前の版と同じ形）
+        assert!(!serde_json::to_string(&usage)
+            .unwrap()
+            .contains("resetCreditsExpiresAt"));
     }
 
     #[test]
@@ -1094,6 +1448,8 @@ mod tests {
                 session_pct: Some(5.0),
                 session_resets_at: None,
                 reset_credits: Some(2),
+                reset_credits_expires_at: None,
+                reset_credits_at: None,
                 requires_reauth: false,
                 queried_at: Some(100),
             },
@@ -1106,6 +1462,8 @@ mod tests {
                 session_pct: None,
                 session_resets_at: None,
                 reset_credits: None,
+                reset_credits_expires_at: None,
+                reset_credits_at: None,
                 requires_reauth: false,
                 queried_at: Some(100),
             },
@@ -1132,6 +1490,152 @@ mod tests {
         );
         let b = next.accounts.iter().find(|x| x.id == "b").unwrap();
         assert_eq!((b.weekly_pct, b.queried_at), (Some(20.0), Some(200)));
+    }
+
+    const HOUR: i64 = 60 * 60 * 1000;
+
+    fn remote_pc(pc: &str, tailnet: Option<&str>, updated_at: i64) -> RemotePc {
+        let mut status = collect(pc, None, vec![], updated_at);
+        status.tailnet_name = tailnet.map(str::to_string);
+        (status, file_name_for(pc), format!("sha-{pc}"))
+    }
+
+    #[test]
+    fn only_my_own_stale_file_under_an_older_name_is_superseded() {
+        let now = 100 * HOUR;
+        let (mine, my_file, _) = remote_pc("note2", Some("ts-2"), now);
+        let check = |(old, file, _): RemotePc| is_superseded(&old, &file, &mine, &my_file);
+        assert!(check(remote_pc("Laptop", Some("ts-2"), now - 2 * HOUR)));
+        assert!(check(remote_pc("Laptop", Some("TS-2"), now - 2 * HOUR)));
+        // 別の PC・Tailscale の名前が分からない・自分の今の file・まだ動いている・自分より新しい
+        assert!(!check(remote_pc("Laptop", Some("ts-3"), now - 2 * HOUR)));
+        assert!(!check(remote_pc("Laptop", None, now - 2 * HOUR)));
+        assert!(!check(remote_pc("note2", Some("ts-2"), now - 2 * HOUR)));
+        assert!(!check(remote_pc("Laptop", Some("ts-2"), now - STALE_MS)));
+        assert!(!check(remote_pc("Laptop", Some("ts-2"), now + HOUR)));
+        // この PC の Tailscale の名前が分からなければ、同じく分からない file も消さない
+        for name in [None, Some(" ")] {
+            let (unnamed, file, _) = remote_pc("note2", name, now);
+            let (old, old_file, _) = remote_pc("Laptop", name, now - 2 * HOUR);
+            assert!(!is_superseded(&old, &old_file, &unnamed, &file));
+        }
+    }
+
+    #[test]
+    fn removal_is_refused_for_this_pc_and_for_updated_ones() {
+        let now = 100 * HOUR;
+        let old = now - 5 * HOUR;
+        let pcs = vec![
+            remote_pc("me", None, old),
+            remote_pc("gone", None, old),
+            remote_pc("alive", None, now - HOUR),
+        ];
+        let pick = |pc: &str, at: i64| {
+            pick_removal(&pcs, pc, at, "me.json", now)
+                .map(|found| found.map(|(_, file, _)| file.clone()))
+        };
+        assert_eq!(pick("gone", old), Ok(Some("gone.json".to_string())));
+        assert_eq!(pick("nobody", old), Ok(None));
+        assert!(pick("me", old).is_err());
+        assert!(pick("gone", old - 1).is_err());
+        assert!(pick("alive", now - HOUR).is_err());
+    }
+
+    /// 本物の GitHub を呼ばず、受け取った引数と本文を書き残す `gh` の代わり
+    #[cfg(unix)]
+    fn fake_gh(dir: &Path, pcs: &[RemotePc], delete_ok: bool) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let entries: Vec<Value> = pcs
+            .iter()
+            .map(|(status, file, sha)| {
+                json!({"name": file, "oid": sha, "object": {"text": serde_json::to_string(status).unwrap()}})
+            })
+            .collect();
+        std::fs::write(
+            dir.join("reply.json"),
+            json!({"data": {"repository": {"pcs": {"entries": entries}, "labels": null}}})
+                .to_string(),
+        )
+        .unwrap();
+        let path = dir.join("gh");
+        std::fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\ncd '{}'\nif [ \"$2\" = graphql ]; then echo read >> calls; cat reply.json; exit 0; fi\necho \"$3 $4\" >> calls\ncat >> calls\necho >> calls\nexit {}\n",
+                dir.display(),
+                i32::from(!delete_ok)
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn removing_a_pc_deletes_only_its_file_with_the_sha_it_read() {
+        let now = 100 * HOUR;
+        let old = now - 5 * HOUR;
+        let pcs = [remote_pc("gone", None, old), remote_pc("other", None, old)];
+        let run = |delete_ok: bool, pc: &str, at: i64| {
+            let dir = tempfile::tempdir().unwrap();
+            let gh = fake_gh(dir.path(), &pcs, delete_ok);
+            let result = remove_with(&gh, "o/r", "me.json", pc, at, now);
+            (
+                result,
+                std::fs::read_to_string(dir.path().join("calls")).unwrap(),
+            )
+        };
+        let (result, calls) = run(true, "gone", old);
+        assert_eq!(result, Ok(()));
+        let lines: Vec<&str> = calls.lines().collect();
+        assert_eq!(
+            lines[..2],
+            ["read", "DELETE repos/o/r/contents/pcs/gone.json"]
+        );
+        let body: Value = serde_json::from_str(lines[2]).unwrap();
+        assert_eq!(body, json!({"message": "remove: gone", "sha": "sha-gone"}));
+        assert_eq!(calls.matches("DELETE").count(), 1);
+
+        // 見ていた時から更新されていれば、消す操作を呼ばない
+        let (result, calls) = run(true, "gone", old - 1);
+        assert!(result.is_err());
+        assert_eq!(calls, "read\n");
+
+        // 断られたら読み直して 1 回だけやり直す
+        let (result, calls) = run(false, "gone", old);
+        assert!(result.is_err());
+        assert_eq!(calls.matches("read").count(), 2);
+        assert_eq!(calls.matches("DELETE").count(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn superseded_files_leave_the_list_only_when_deleted() {
+        let now = 100 * HOUR;
+        let (mine, my_file, _) = remote_pc("note2", Some("ts-2"), now);
+        for delete_ok in [true, false] {
+            let mut pcs = vec![
+                remote_pc("Laptop", Some("ts-2"), now - 5 * HOUR),
+                remote_pc("other", Some("ts-3"), now - 5 * HOUR),
+            ];
+            let dir = tempfile::tempdir().unwrap();
+            let gh = fake_gh(dir.path(), &pcs, delete_ok);
+            remove_superseded(&gh, "o/r", &mine, &my_file, &mut pcs);
+            let left: Vec<&str> = pcs
+                .iter()
+                .map(|(status, _, _)| status.pc.as_str())
+                .collect();
+            let expected = if delete_ok {
+                vec!["other"]
+            } else {
+                vec!["Laptop", "other"]
+            };
+            assert_eq!(left, expected);
+            let calls = std::fs::read_to_string(dir.path().join("calls")).unwrap();
+            assert_eq!(calls.matches("DELETE").count(), 1);
+            assert!(calls.contains("pcs/laptop.json"));
+        }
     }
 
     #[test]

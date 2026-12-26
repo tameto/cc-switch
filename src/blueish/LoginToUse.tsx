@@ -74,10 +74,13 @@ export type LoginToUse = ReturnType<typeof useLoginToUse>;
 export function LoginToUseBar({
   login,
   waitingCard,
+  emailCopied,
 }: {
   login: LoginToUse;
   /** ログインは済み、カードができるのを待って切り替える */
   waitingCard: string | null;
+  /** ログインするアカウントのメールアドレスをクリップボードへ入れられた */
+  emailCopied: boolean;
 }) {
   const { target, mismatch, auth } = login;
   if (target) {
@@ -98,6 +101,8 @@ export function LoginToUseBar({
                   ? "終わると、この PC の Claude Code をこのアカウントに切り替えます。"
                   : "終わると、この PC に登録します（上限なので切り替えはしません）。"}
                 ブラウザで別のアカウントに入っている時は、先にそちらでログアウトするか切り替えてください。
+                {emailCopied &&
+                  "メールアドレスはコピー済みです。ログインの画面で貼り付けられます。"}
               </>
             ) : (
               "ログインの準備中…"

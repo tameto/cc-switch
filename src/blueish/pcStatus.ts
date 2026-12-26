@@ -2,6 +2,7 @@
  * BLUEISH 版: 全 PC の Claude Code の状況（Rust の `pc_status_sync`）と、画面に出す形への組み替え。
  */
 import { invoke } from "@tauri-apps/api/core";
+import { compareNames } from "./names";
 import { isPast } from "./time";
 
 export interface AccountUsage {
@@ -62,9 +63,12 @@ export const pcStatusApi = {
   /** 空のラベルで外す。全 PC の共有に書く */
   setLabel: (pc: string, label: string): Promise<Record<string, string>> =>
     invoke("pc_status_set_label", { pc, label }),
+  /** 長く更新の無い PC を外す（全 PC の一覧から消える）。updatedAt から書き直されていれば断る */
+  remove: (pc: string, updatedAt: number): Promise<void> =>
+    invoke("pc_status_remove", { pc, updatedAt }),
 };
 
-/** 書き出しが止まっているとみなす時間（各 PC は変化が無くても 30 分ごとに書く） */
+/** 書き出しが止まっているとみなす時間（各 PC は変化が無くても 30 分ごとに書く。Rust の `STALE_MS` と同じ） */
 export const STALE_AFTER_MS = 90 * 60 * 1000;
 
 export type AccountState = "available" | "limited" | "unknown";
@@ -75,6 +79,8 @@ export const NEARLY_LIMITED_AT_PCT = 95;
 export interface AccountRow {
   id: string;
   label: string;
+  /** 分からない時は null（label は代わりの名前になる） */
+  email?: string | null;
   plan?: string | null;
   /** 今このアカウントでログインしている PC */
   usedBy: string[];
@@ -204,6 +210,7 @@ export function buildAccountRows(
     rows.push({
       id,
       label: accountLabel(id, usage.email),
+      email: usage.email || null,
       plan: usage.plan,
       usedBy: [...(usedBy.get(id) ?? [])].sort(),
       registeredOn: [...(registered.get(id) ?? [])].sort(),
@@ -223,23 +230,29 @@ export function buildAccountRows(
     });
   }
 
-  // 使える → 上限（早く戻る順）→ 不明。使える同士は空きの多い順
-  const order: Record<AccountState, number> = {
-    available: 0,
-    limited: 1,
-    unknown: 2,
+  // 切り替え先を探す順: この PC で使用中 → 使えて空いている → 使えるがほかの PC が使用中
+  // → 上限（早く戻る順）→ 不明。使える同士は週の使用率の低い順
+  const current = board.pcs.find(
+    (pc) => pc.pc === board.thisPc,
+  )?.currentAccount;
+  const rank = (row: AccountRow) => {
+    if (row.id === current) return 0;
+    if (row.state === "available") return row.usedBy.length === 0 ? 1 : 2;
+    return row.state === "limited" ? 3 : 4;
   };
-  rows.sort((a, b) => {
-    if (order[a.state] !== order[b.state])
-      return order[a.state] - order[b.state];
-    if (a.state === "available") return (a.weeklyPct ?? 0) - (b.weeklyPct ?? 0);
-    if (a.state === "limited") {
-      return (
-        Date.parse(a.availableAt ?? "") - Date.parse(b.availableAt ?? "") || 0
-      );
-    }
-    return a.label.localeCompare(b.label);
-  });
+  // 再開の時刻が分からない上限は、上限の中の最後
+  const resumesAt = (row: AccountRow) => {
+    const at = Date.parse(row.availableAt ?? "");
+    return Number.isNaN(at) ? Number.MAX_SAFE_INTEGER : at;
+  };
+  rows.sort(
+    (a, b) =>
+      rank(a) - rank(b) ||
+      (a.state === "limited"
+        ? resumesAt(a) - resumesAt(b)
+        : (a.weeklyPct ?? 0) - (b.weeklyPct ?? 0)) ||
+      compareNames(a.label, b.label),
+  );
   return rows;
 }
 
@@ -266,6 +279,14 @@ export interface PcRow {
   resetCredits?: number | null;
   resetCreditsExpiresAt?: string | null;
   accountCount: number;
+}
+
+/**
+ * 書き出しが止まっているのに、オフラインとも分からない（アプリが止まっているかも）。
+ * オフラインと分かっている PC は、ノートを閉じただけなので含めない
+ */
+export function appSeemsStopped(row: PcRow): boolean {
+  return row.stale && row.online !== false;
 }
 
 function sameName(a: string | null | undefined, b: string | null | undefined) {
@@ -392,10 +413,16 @@ export function buildPcRows(board: PcStatusBoard, now = Date.now()): PcRow[] {
       accountCount: 0,
     });
   }
+  // いつ見ても同じ場所にあるように名前の順。アプリの無い PC と、止まっているらしい PC は後ろ
+  const rank = (row: PcRow) => {
+    if (row.isThisPc) return 0;
+    if (appSeemsStopped(row)) return 3;
+    return row.noApp ? 2 : 1;
+  };
   return rows.sort(
     (a, b) =>
-      Number(b.isThisPc) - Number(a.isThisPc) ||
-      Number(a.noApp) - Number(b.noApp) ||
-      a.pc.localeCompare(b.pc),
+      rank(a) - rank(b) ||
+      compareNames(a.label ?? a.pc, b.label ?? b.pc) ||
+      (b.updatedAt ?? 0) - (a.updatedAt ?? 0),
   );
 }

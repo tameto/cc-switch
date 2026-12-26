@@ -15,6 +15,9 @@
 | PC にラベルを付ける（一覧の鉛筆。全 PC で共有）。アカウントのカードに、そのアカウントを使っている PC のラベルを出す | `src/blueish/PcStatusPanel.tsx` の `PcNameCell`、`src/blueish/AccountPcChips.tsx`、`src/components/providers/ProviderCard.tsx`、`pc_status.rs` の `set_label` |
 | 一覧から切り替える（アカウントの行の「この PC で使う」。カードの「使用」と同じ切り替え。ほかの PC が使っているアカウントは「共用になります」を出してからもう一度押す。上限・この PC で再ログインが要るアカウントは押せない）。この PC のアカウントが上限か使用率 90% 以上なら、一覧の上に空いているアカウントへの切り替えを出す | `src/blueish/AccountSwitch.tsx`、`src/blueish/switchTarget.ts`、`src/components/providers/mode/SwitchModePanel.tsx`（カードの切り替えを渡す） |
 | 未登録・この PC で再ログインが要るアカウントの行に「ログインして使う」（授権中心の「追加」と同じブラウザのログイン → 自動でできる公式のカードへ切り替える。違うアカウントでログインした時はその旨を出す）。週・5時間枠 95% 以上は「ほぼ上限」として上限と同じに扱う | `src/blueish/LoginToUse.tsx`、`src/blueish/AccountSwitch.tsx`、`src/blueish/pcStatus.ts` の `NEARLY_LIMITED_AT_PCT`、`ClaudeOfficialSection.tsx`（`ClaudePasteCode` を export） |
+| 「ログインして使う」などログインを始めるボタンで、そのアカウントのメールアドレスをクリップボードへ入れる（失敗してもログインは続ける。メールの分からないアカウントでは入れない） | `src/blueish/PcStatusPanel.tsx` の `loginFor` |
+| 2 つの表の並べ替え（見出しを押すたびに 昇順 → 降順 → 基本の順。選んだ並びはその PC に残す）と、基本の順 | `src/blueish/tableSort.ts`、`src/blueish/SortHeader.tsx`、`src/blueish/pcStatus.ts` の `buildPcRows`・`buildAccountRows` |
+| 長く更新の無い PC を一覧から外す・名前を替えた PC の前の file を片付ける | `pc_status.rs` の `remove_pc`・`remove_superseded`、`src/blueish/PcStatusPanel.tsx` |
 | ほかの PC への入れ方の台本 | `scripts/blueish/install.sh` |
 | 各 PC の状況を非公開 repo へ書き出し、全 PC 分を読む | `src-tauri/src/services/pc_status.rs`、`src-tauri/src/commands/pc_status.rs` |
 | Claude のリセット券の残りと期限を、Claude Code が `.claude.json` に残した控え（`cachedUsageUtilization.utilization.cedar_ember.grants[]` の `resets_left`・`ends_at`）から読む。通信は足さない・券を使う口は入れない | `src-tauri/src/services/subscription.rs` の `claude_reset_credits`、`pc_status.rs` の `newest_reset_credits`・`carry_over_reset_credits`、`src/blueish/pcStatus.ts` の `latestResetCredits` |
@@ -29,11 +32,19 @@
 - 書かないもの: トークン・資格情報・手元の path。
 - GitHub へは各 PC でログイン済みの `gh` を使う（アプリはトークンを持たない）。`gh` が無い・ログインしていない時は、その旨を画面に出し、自分の PC の分だけ表示する。
 - PC のラベルは同じ repo の `labels.json`（PC 名 → ラベル）。一覧の鉛筆で付ける・直す・外す（空で保存）。どの PC で付けても全 PC に出る。40 文字まで・改行は不可。
+- 90 分以上更新の無い PC の行には「一覧から外す」を出す（この PC には出さない）。確かめてから、共有のその PC の file を消す。画面で見ていた時から更新されていれば消さない。その PC のアプリがまた動けば一覧に戻る。Tailscale に見える PC は「アプリ未導入」の行として残る。
+- PC の名前（`pcName`・`~/.claude/blueish-pc`・コンピュータ名）を替えると、新しい名前の file に書き始める。前の名前の file は、替えた PC のアプリが次に書き出せた時に自分で消す。消すのは、Tailscale の名前が自分と同じ・file 名が違う・自分より古い・90 分以上更新が無い、を全部満たす物だけ。消した file の名前はアプリの log に残す。Tailscale の無い PC では消さないので、「一覧から外す」を使う。
 - Tailscale が入っていれば `tailscale status --json` を読み（ほかの PC へは何も送らない）、Tailscale に見える PC を全部行に出す。アプリの無い PC は「アプリ未導入（アカウント不明）」。アカウントは Tailscale からは分からない。
 - 今ログインしているアカウントがアプリに登録されていない PC では、`~/.claude.json` の `oauthAccount`（メール・プラン）と使用率のキャッシュから、そのアカウントだけを書き出す（トークンは読まない）。一覧は、その PC の登録に無いアカウントをほかの PC の登録から引く。
 - アプリを起動し直すと起動中に取った使用率が消えるため、新しい値が無いアカウントは前に書き出した値を取得の時刻ごと引き継ぐ。
 - リセット券は使用率と別に扱う。使用率だけ新しく取れて券が読めない時は、前に読めた値を取ってから 1 日か一番早い期限まで残す。画面は、券を読めた PC のうち一番新しい値を出す（前の版の PC は空のまま書き出すため）。
 - 使用率は新しく取りに行かない。各カードが取った値か Claude Code のキャッシュ（各アカウントの `.claude.json` の `cachedUsageUtilization`）を使う。全アカウントを取り直す時は画面の「全アカウントを取り直す」を押す。
+
+基本の並び順:
+
+- PC ごと: この PC → 表示名の順（数字は数として比べる）→ アプリの無い PC → 「アプリが止まっているかも」の PC。オフラインと分かっている PC は名前の順のまま（ノートを閉じるたびに場所が動かないように）。
+- アカウントごと: この PC で使用中 → 使えて空いている → 使えるがほかの PC が使用中（どちらも週の使用率の低い順）→ ほぼ上限・上限（早く復活する順）→ 不明。
+- 見出しで並べ替えた時、値の無い行（「—」）はどちら向きでも末尾。
 
 設定（任意）: `~/.cc-switch/blueish.json`
 

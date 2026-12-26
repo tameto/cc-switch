@@ -25,6 +25,9 @@ pub const DEFAULT_STATUS_REPO: &str = "tameto/cc-switch-status";
 const STATUS_DIR: &str = "pcs";
 /// 中身が変わらなくても、これだけ経ったら書き直す（「この PC は動いている」の印）。
 const HEARTBEAT_MS: i64 = 30 * 60 * 1000;
+/// これだけ書き出しが無ければ止まっているとみなす（画面の `STALE_AFTER_MS` と同じ）。
+/// 動いている PC の状況を消さないよう、これより新しい file は消さない。
+const STALE_MS: i64 = 90 * 60 * 1000;
 const GH_TIMEOUT: Duration = Duration::from_secs(25);
 const CONFIG_FILE: &str = "blueish.json";
 
@@ -484,9 +487,12 @@ fn split_repo(repo: &str) -> Result<(&str, &str), String> {
         .ok_or_else(|| format!("statusRepo は owner/name の形で書いてください: {repo}"))
 }
 
-/// 全 PC の JSON を 1 回の GraphQL で読む。返りは (状況, file 名, blob の sha)。
+/// (状況, file 名, blob の sha)
+type RemotePc = (PcStatus, String, String);
+
+/// 全 PC の JSON を 1 回の GraphQL で読む。
 struct Remote {
-    pcs: Vec<(PcStatus, String, String)>,
+    pcs: Vec<RemotePc>,
     labels: BTreeMap<String, String>,
 }
 
@@ -739,6 +745,149 @@ fn publish(
     Ok(())
 }
 
+// ── 古い状況を消す ─────────────────────────────────────────────
+
+/// `pcs/<file>` を 1 つ消す。読んだ時の sha を渡すので、その後に書き直されていれば GitHub が断る
+fn delete_file(
+    gh: &Path,
+    repo: &str,
+    file: &str,
+    sha: &str,
+    message: &str,
+) -> Result<CliOutput, String> {
+    let body = serde_json::to_vec(&json!({"message": message, "sha": sha}))
+        .map_err(|error| error.to_string())?;
+    run_cli(
+        gh,
+        &[
+            "api",
+            "-X",
+            "DELETE",
+            &format!("repos/{repo}/contents/{STATUS_DIR}/{file}"),
+            "--input",
+            "-",
+            "--silent",
+        ],
+        Some(&body),
+    )
+}
+
+/// 名前を替える前にこの PC が書いた file か。次を全部満たす時だけ true:
+/// Tailscale の名前がこの PC と同じ・file 名が違う・この PC の今の状況より古い・書き出しが止まっている
+fn is_superseded(old: &PcStatus, old_file: &str, mine: &PcStatus, my_file: &str) -> bool {
+    let name = |status: &PcStatus| {
+        status
+            .tailnet_name
+            .as_deref()
+            .map(|name| name.trim().to_ascii_lowercase())
+            .filter(|name| !name.is_empty())
+    };
+    name(mine).is_some()
+        && name(mine) == name(old)
+        && old_file != my_file
+        && old.updated_at < mine.updated_at
+        && mine.updated_at - old.updated_at > STALE_MS
+}
+
+/// PC の名前を替えると新しい file に書き始め、前の名前の file が残って同じ PC が 2 行になる。
+/// 自分の前の file だけを消し、消せた分を一覧からも除く。消せなければ次に書き出した時にまた試す
+fn remove_superseded(
+    gh: &Path,
+    repo: &str,
+    mine: &PcStatus,
+    my_file: &str,
+    pcs: &mut Vec<RemotePc>,
+) {
+    pcs.retain(|(old, file, sha)| {
+        if !is_superseded(old, file, mine, my_file) {
+            return true;
+        }
+        let message = format!("remove: {}（{} に名前を替えた）", old.pc, mine.pc);
+        match delete_file(gh, repo, file, sha, &message) {
+            Ok(out) if out.ok => {
+                log::info!("[PcStatus] 名前を替える前の状況を消しました: {STATUS_DIR}/{file}");
+                false
+            }
+            Ok(out) => {
+                log::warn!(
+                    "[PcStatus] {STATUS_DIR}/{file} を消せません: {}",
+                    out.stderr
+                );
+                true
+            }
+            Err(error) => {
+                log::warn!("[PcStatus] {STATUS_DIR}/{file} を消せません: {error}");
+                true
+            }
+        }
+    });
+}
+
+/// 一覧から外す file を選ぶ。None はもう無い（ほかの PC が先に外した）。
+/// `updated_at` は画面で見ていた最終更新。それから書き直されていれば断る
+fn pick_removal<'a>(
+    pcs: &'a [RemotePc],
+    pc: &str,
+    updated_at: i64,
+    my_file: &str,
+    now_ms: i64,
+) -> Result<Option<&'a RemotePc>, String> {
+    let Some(found) = pcs.iter().find(|(status, _, _)| status.pc == pc) else {
+        return Ok(None);
+    };
+    let (status, file, _) = found;
+    if file == my_file {
+        return Err("この PC は一覧から外せません".to_string());
+    }
+    if status.updated_at != updated_at || now_ms - status.updated_at <= STALE_MS {
+        return Err(format!(
+            "{pc} の状況が新しくなっていたので、外しませんでした"
+        ));
+    }
+    Ok(Some(found))
+}
+
+fn remove_with(
+    gh: &Path,
+    repo: &str,
+    my_file: &str,
+    pc: &str,
+    updated_at: i64,
+    now_ms: i64,
+) -> Result<(), String> {
+    let mut last_error = String::new();
+    for _ in 0..2 {
+        let remote = fetch_all(gh, repo)?;
+        let Some((_, file, sha)) = pick_removal(&remote.pcs, pc, updated_at, my_file, now_ms)?
+        else {
+            return Ok(());
+        };
+        let out = delete_file(gh, repo, file, sha, &format!("remove: {pc}"))?;
+        if out.ok {
+            log::info!("[PcStatus] 一覧から外しました: {STATUS_DIR}/{file}");
+            return Ok(());
+        }
+        // ほかの PC が同時に書いた等: 読み直し、外してよいかも確かめ直して 1 回だけやり直す
+        last_error = out.stderr;
+    }
+    Err(gh_error("一覧から外す操作", &last_error))
+}
+
+/// 長く更新の無い PC を一覧から外す（共有 repo のその PC の file を消す）。
+/// その PC のアプリがまた動けば、書き直されて一覧に戻る
+pub fn remove_pc(
+    config: &LocalConfig,
+    pc: &str,
+    updated_at: i64,
+    now_ms: i64,
+) -> Result<(), String> {
+    let gh = gh_path().ok_or_else(|| {
+        "gh が見つかりません。brew install gh と gh auth login を行ってください".to_string()
+    })?;
+    let my_file = file_name_for(&pc_name(config));
+    remove_with(&gh, &status_repo(config), &my_file, pc, updated_at, now_ms)
+}
+
 fn gh_error(what: &str, stderr: &str) -> String {
     let first = stderr.lines().next().unwrap_or("").trim();
     if stderr.contains("auth login") || stderr.contains("not logged") {
@@ -880,7 +1029,7 @@ pub fn sync(config: &LocalConfig, mut mine: PcStatus, tailnet: Vec<TailnetPc>) -
         );
         return board;
     };
-    let remote = match fetch_all(&gh, &repo) {
+    let mut remote = match fetch_all(&gh, &repo) {
         Ok(remote) => remote,
         Err(error) => {
             board.pcs = vec![mine];
@@ -905,6 +1054,10 @@ pub fn sync(config: &LocalConfig, mut mine: PcStatus, tailnet: Vec<TailnetPc>) -
             Ok(()) => board.published = true,
             Err(e) => board.error = Some(e),
         }
+    }
+    // 今の名前で書けた時だけ、前の名前の分を片付ける（書けないまま消すと一覧から居なくなる）
+    if board.published {
+        remove_superseded(&gh, &repo, &mine, &file, &mut remote.pcs);
     }
     let mut pcs: Vec<PcStatus> = remote
         .pcs
@@ -1337,6 +1490,152 @@ mod tests {
         );
         let b = next.accounts.iter().find(|x| x.id == "b").unwrap();
         assert_eq!((b.weekly_pct, b.queried_at), (Some(20.0), Some(200)));
+    }
+
+    const HOUR: i64 = 60 * 60 * 1000;
+
+    fn remote_pc(pc: &str, tailnet: Option<&str>, updated_at: i64) -> RemotePc {
+        let mut status = collect(pc, None, vec![], updated_at);
+        status.tailnet_name = tailnet.map(str::to_string);
+        (status, file_name_for(pc), format!("sha-{pc}"))
+    }
+
+    #[test]
+    fn only_my_own_stale_file_under_an_older_name_is_superseded() {
+        let now = 100 * HOUR;
+        let (mine, my_file, _) = remote_pc("note2", Some("ts-2"), now);
+        let check = |(old, file, _): RemotePc| is_superseded(&old, &file, &mine, &my_file);
+        assert!(check(remote_pc("Laptop", Some("ts-2"), now - 2 * HOUR)));
+        assert!(check(remote_pc("Laptop", Some("TS-2"), now - 2 * HOUR)));
+        // 別の PC・Tailscale の名前が分からない・自分の今の file・まだ動いている・自分より新しい
+        assert!(!check(remote_pc("Laptop", Some("ts-3"), now - 2 * HOUR)));
+        assert!(!check(remote_pc("Laptop", None, now - 2 * HOUR)));
+        assert!(!check(remote_pc("note2", Some("ts-2"), now - 2 * HOUR)));
+        assert!(!check(remote_pc("Laptop", Some("ts-2"), now - STALE_MS)));
+        assert!(!check(remote_pc("Laptop", Some("ts-2"), now + HOUR)));
+        // この PC の Tailscale の名前が分からなければ、同じく分からない file も消さない
+        for name in [None, Some(" ")] {
+            let (unnamed, file, _) = remote_pc("note2", name, now);
+            let (old, old_file, _) = remote_pc("Laptop", name, now - 2 * HOUR);
+            assert!(!is_superseded(&old, &old_file, &unnamed, &file));
+        }
+    }
+
+    #[test]
+    fn removal_is_refused_for_this_pc_and_for_updated_ones() {
+        let now = 100 * HOUR;
+        let old = now - 5 * HOUR;
+        let pcs = vec![
+            remote_pc("me", None, old),
+            remote_pc("gone", None, old),
+            remote_pc("alive", None, now - HOUR),
+        ];
+        let pick = |pc: &str, at: i64| {
+            pick_removal(&pcs, pc, at, "me.json", now)
+                .map(|found| found.map(|(_, file, _)| file.clone()))
+        };
+        assert_eq!(pick("gone", old), Ok(Some("gone.json".to_string())));
+        assert_eq!(pick("nobody", old), Ok(None));
+        assert!(pick("me", old).is_err());
+        assert!(pick("gone", old - 1).is_err());
+        assert!(pick("alive", now - HOUR).is_err());
+    }
+
+    /// 本物の GitHub を呼ばず、受け取った引数と本文を書き残す `gh` の代わり
+    #[cfg(unix)]
+    fn fake_gh(dir: &Path, pcs: &[RemotePc], delete_ok: bool) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let entries: Vec<Value> = pcs
+            .iter()
+            .map(|(status, file, sha)| {
+                json!({"name": file, "oid": sha, "object": {"text": serde_json::to_string(status).unwrap()}})
+            })
+            .collect();
+        std::fs::write(
+            dir.join("reply.json"),
+            json!({"data": {"repository": {"pcs": {"entries": entries}, "labels": null}}})
+                .to_string(),
+        )
+        .unwrap();
+        let path = dir.join("gh");
+        std::fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\ncd '{}'\nif [ \"$2\" = graphql ]; then echo read >> calls; cat reply.json; exit 0; fi\necho \"$3 $4\" >> calls\ncat >> calls\necho >> calls\nexit {}\n",
+                dir.display(),
+                i32::from(!delete_ok)
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn removing_a_pc_deletes_only_its_file_with_the_sha_it_read() {
+        let now = 100 * HOUR;
+        let old = now - 5 * HOUR;
+        let pcs = [remote_pc("gone", None, old), remote_pc("other", None, old)];
+        let run = |delete_ok: bool, pc: &str, at: i64| {
+            let dir = tempfile::tempdir().unwrap();
+            let gh = fake_gh(dir.path(), &pcs, delete_ok);
+            let result = remove_with(&gh, "o/r", "me.json", pc, at, now);
+            (
+                result,
+                std::fs::read_to_string(dir.path().join("calls")).unwrap(),
+            )
+        };
+        let (result, calls) = run(true, "gone", old);
+        assert_eq!(result, Ok(()));
+        let lines: Vec<&str> = calls.lines().collect();
+        assert_eq!(
+            lines[..2],
+            ["read", "DELETE repos/o/r/contents/pcs/gone.json"]
+        );
+        let body: Value = serde_json::from_str(lines[2]).unwrap();
+        assert_eq!(body, json!({"message": "remove: gone", "sha": "sha-gone"}));
+        assert_eq!(calls.matches("DELETE").count(), 1);
+
+        // 見ていた時から更新されていれば、消す操作を呼ばない
+        let (result, calls) = run(true, "gone", old - 1);
+        assert!(result.is_err());
+        assert_eq!(calls, "read\n");
+
+        // 断られたら読み直して 1 回だけやり直す
+        let (result, calls) = run(false, "gone", old);
+        assert!(result.is_err());
+        assert_eq!(calls.matches("read").count(), 2);
+        assert_eq!(calls.matches("DELETE").count(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn superseded_files_leave_the_list_only_when_deleted() {
+        let now = 100 * HOUR;
+        let (mine, my_file, _) = remote_pc("note2", Some("ts-2"), now);
+        for delete_ok in [true, false] {
+            let mut pcs = vec![
+                remote_pc("Laptop", Some("ts-2"), now - 5 * HOUR),
+                remote_pc("other", Some("ts-3"), now - 5 * HOUR),
+            ];
+            let dir = tempfile::tempdir().unwrap();
+            let gh = fake_gh(dir.path(), &pcs, delete_ok);
+            remove_superseded(&gh, "o/r", &mine, &my_file, &mut pcs);
+            let left: Vec<&str> = pcs
+                .iter()
+                .map(|(status, _, _)| status.pc.as_str())
+                .collect();
+            let expected = if delete_ok {
+                vec!["other"]
+            } else {
+                vec!["Laptop", "other"]
+            };
+            assert_eq!(left, expected);
+            let calls = std::fs::read_to_string(dir.path().join("calls")).unwrap();
+            assert_eq!(calls.matches("DELETE").count(), 1);
+            assert!(calls.contains("pcs/laptop.json"));
+        }
     }
 
     #[test]

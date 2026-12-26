@@ -14,8 +14,11 @@ import {
   RefreshCw,
   X,
 } from "lucide-react";
+import { ConfirmDialog } from "@/components/ConfirmDialog";
 import { Button } from "@/components/ui/button";
 import { subscriptionApi } from "@/lib/api/subscription";
+import { copyText } from "@/lib/clipboard";
+import { toast } from "@/lib/toast";
 import type { Provider } from "@/types";
 import {
   accountProviders,
@@ -29,7 +32,17 @@ import {
   type SwitchTo,
 } from "./AccountSwitch";
 import { LoginToUseBar, useLoginToUse, type LoginTarget } from "./LoginToUse";
+import { SortCaption, SortHeaderRow } from "./SortHeader";
 import {
+  ACCOUNT_COLUMNS,
+  accountSortValue,
+  PC_COLUMNS,
+  pcSortValue,
+  sortRows,
+  useTableSort,
+} from "./tableSort";
+import {
+  appSeemsStopped,
   buildAccountRows,
   buildPcRows,
   PC_STATUS_QUERY_KEY,
@@ -266,96 +279,117 @@ function PcTable({
   rows,
   now,
   onSaveLabel,
+  onRemove,
 }: {
   rows: PcRow[];
   now: number;
   onSaveLabel: SaveLabel;
+  onRemove: (row: PcRow) => void;
 }) {
+  const { sort, toggle, reset } = useTableSort("pc", PC_COLUMNS);
+  const shown = sort
+    ? sortRows(rows, (row) => pcSortValue(row, sort.key, now), sort.dir)
+    : rows;
   return (
-    <table className="w-full text-sm">
-      <thead>
-        <tr className="border-b border-border text-left text-xs text-fg-3">
-          <th className="py-1.5 pr-3 font-medium">PC</th>
-          <th className="py-1.5 pr-3 font-medium">使用中のアカウント</th>
-          <th className="py-1.5 pr-3 font-medium">週の使用率</th>
-          <th className="py-1.5 pr-3 font-medium">週の再開</th>
-          <th className="py-1.5 pr-3 font-medium">リセット券</th>
-          <th className="py-1.5 font-medium">最終更新</th>
-        </tr>
-      </thead>
-      <tbody>
-        {rows.map((row) => {
-          const weeklyPassed = isPast(row.current?.weeklyResetsAt, now);
-          const dash = <span className="text-fg-3">—</span>;
-          return (
-            <tr
-              key={row.pc}
-              className="border-b border-border last:border-0 align-top"
-            >
-              <td className="py-2 pr-3">
-                <PcNameCell row={row} onSave={onSaveLabel} />
-              </td>
-              <td className="py-2 pr-3 text-fg-1">
-                {row.noApp ? (
-                  <span className="text-fg-3">
-                    アプリ未導入（アカウント不明）
-                  </span>
-                ) : (
-                  (row.currentLabel ?? (
-                    <span className="text-fg-3">ログインなし</span>
-                  ))
-                )}
-              </td>
-              <td className="py-2 pr-3">
-                {row.noApp ? (
-                  dash
-                ) : (
-                  <>
-                    {weeklyPassed ? "0%" : pct(row.current?.weeklyPct)}
-                    <Bar
-                      value={
-                        weeklyPassed ? 0 : (row.current?.weeklyPct ?? null)
-                      }
+    <div>
+      <SortCaption
+        title="PC ごと"
+        baseOrder="この PC → 名前の順 → アプリの無い PC → 止まっているかもしれない PC"
+        columns={PC_COLUMNS}
+        sort={sort}
+        onReset={reset}
+      />
+      <div className="overflow-x-auto">
+        <table className="w-full text-sm">
+          <thead>
+            <SortHeaderRow columns={PC_COLUMNS} sort={sort} onToggle={toggle} />
+          </thead>
+          <tbody>
+            {shown.map((row) => {
+              const weeklyPassed = isPast(row.current?.weeklyResetsAt, now);
+              const dash = <span className="text-fg-3">—</span>;
+              return (
+                <tr
+                  key={row.pc}
+                  className="border-b border-border last:border-0 align-top"
+                >
+                  <td className="py-2 pr-3">
+                    <PcNameCell row={row} onSave={onSaveLabel} />
+                  </td>
+                  <td className="py-2 pr-3 text-fg-1">
+                    {row.noApp ? (
+                      <span className="text-fg-3">
+                        アプリ未導入（アカウント不明）
+                      </span>
+                    ) : (
+                      (row.currentLabel ?? (
+                        <span className="text-fg-3">ログインなし</span>
+                      ))
+                    )}
+                  </td>
+                  <td className="py-2 pr-3">
+                    {row.noApp ? (
+                      dash
+                    ) : (
+                      <>
+                        {weeklyPassed ? "0%" : pct(row.current?.weeklyPct)}
+                        <Bar
+                          value={
+                            weeklyPassed ? 0 : (row.current?.weeklyPct ?? null)
+                          }
+                        />
+                      </>
+                    )}
+                  </td>
+                  <td className="py-2 pr-3">
+                    <ResetCell
+                      resetsAt={row.current?.weeklyResetsAt ?? null}
+                      passed={weeklyPassed}
+                      now={now}
                     />
-                  </>
-                )}
-              </td>
-              <td className="py-2 pr-3">
-                <ResetCell
-                  resetsAt={row.current?.weeklyResetsAt ?? null}
-                  passed={weeklyPassed}
-                  now={now}
-                />
-              </td>
-              <td className="py-2 pr-3">
-                {row.currentAccount ? (
-                  <ResetCreditsCell
-                    left={row.resetCredits}
-                    expiresAt={row.resetCreditsExpiresAt}
-                    inUse
-                  />
-                ) : (
-                  dash
-                )}
-              </td>
-              <td className="py-2 whitespace-nowrap">
-                {row.updatedAt == null ? (
-                  dash
-                ) : row.stale && row.online !== false ? (
-                  <Chip tone="warn">
-                    {formatAgo(row.updatedAt, now)}（アプリが止まっているかも）
-                  </Chip>
-                ) : (
-                  <span className="text-fg-2">
-                    {formatAgo(row.updatedAt, now)}
-                  </span>
-                )}
-              </td>
-            </tr>
-          );
-        })}
-      </tbody>
-    </table>
+                  </td>
+                  <td className="py-2 pr-3">
+                    {row.currentAccount ? (
+                      <ResetCreditsCell
+                        left={row.resetCredits}
+                        expiresAt={row.resetCreditsExpiresAt}
+                        inUse
+                      />
+                    ) : (
+                      dash
+                    )}
+                  </td>
+                  <td className="py-2 whitespace-nowrap">
+                    {row.updatedAt == null ? (
+                      dash
+                    ) : appSeemsStopped(row) ? (
+                      <Chip tone="warn">
+                        {formatAgo(row.updatedAt, now)}
+                        （アプリが止まっているかも）
+                      </Chip>
+                    ) : (
+                      <span className="text-fg-2">
+                        {formatAgo(row.updatedAt, now)}
+                      </span>
+                    )}
+                    {row.stale && !row.isThisPc && (
+                      <button
+                        type="button"
+                        aria-label={`${row.label ?? row.pc}（${formatAgo(row.updatedAt, now)}に更新）を一覧から外す`}
+                        className="mt-1 block rounded text-xs text-fg-3 underline underline-offset-2 hover:text-fg-1 focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+                        onClick={() => onRemove(row)}
+                      >
+                        一覧から外す
+                      </button>
+                    )}
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    </div>
   );
 }
 
@@ -381,102 +415,114 @@ function AccountTable({
   display: (pc: string) => string;
   switching: Switching | null;
 }) {
+  const columns = switching
+    ? ACCOUNT_COLUMNS
+    : ACCOUNT_COLUMNS.filter(({ key }) => key !== "switch");
+  const { sort, toggle, reset } = useTableSort("account", ACCOUNT_COLUMNS);
+  const shown = sort
+    ? sortRows(
+        rows,
+        (row) => accountSortValue(row, sort.key, switching, display),
+        sort.dir,
+      )
+    : rows;
   return (
-    <table className="w-full text-sm">
-      <thead>
-        <tr className="border-b border-border text-left text-xs text-fg-3">
-          <th className="py-1.5 pr-3 font-medium">アカウント</th>
-          <th className="py-1.5 pr-3 font-medium">状態</th>
-          {switching && <th className="py-1.5 pr-3 font-medium">この PC で</th>}
-          <th className="py-1.5 pr-3 font-medium">使っている PC</th>
-          <th className="py-1.5 pr-3 font-medium">週の使用率</th>
-          <th className="py-1.5 pr-3 font-medium">週の再開</th>
-          <th className="py-1.5 pr-3 font-medium">5時間枠</th>
-          <th className="py-1.5 pr-3 font-medium">リセット券</th>
-          <th className="py-1.5 font-medium">取得</th>
-        </tr>
-      </thead>
-      <tbody>
-        {rows.map((row) => (
-          <tr
-            key={row.id}
-            className="border-b border-border last:border-0 align-top"
-          >
-            <td className="py-2 pr-3">
-              <div className="font-medium text-fg-1">{row.label}</div>
-              {row.reauthOn.length > 0 && (
-                <div className="text-xs text-warning-text">
-                  再ログインが必要: {row.reauthOn.map(display).join("、")}
-                </div>
-              )}
-            </td>
-            <td className="py-2 pr-3">
-              <StateCell row={row} now={now} />
-            </td>
-            {switching && (
-              <td className="py-2 pr-3">
-                <SwitchCell
-                  row={row}
-                  thisPc={switching.thisPc}
-                  isCurrent={row.id === switching.currentAccount}
-                  registered={switching.registered.has(row.id)}
-                  switching={switching.switching}
-                  onSwitch={switching.onSwitch}
-                  onLogin={switching.onLogin}
-                  loginBusy={switching.loginBusy}
-                  display={display}
-                />
-              </td>
-            )}
-            <td className="py-2 pr-3">
-              {row.usedBy.length > 0 ? (
-                <div className="flex flex-wrap gap-1">
-                  {row.usedBy.map((pc) => (
-                    <span key={pc} title={pc}>
-                      <Chip tone="info">{display(pc)}</Chip>
-                    </span>
-                  ))}
-                </div>
-              ) : (
-                <span className="text-fg-3">—</span>
-              )}
-            </td>
-            <td className="py-2 pr-3">
-              {pct(row.weeklyPct)}
-              <Bar value={row.weeklyPct} />
-            </td>
-            <td className="py-2 pr-3">
-              <ResetCell
-                resetsAt={row.weeklyResetsAt}
-                passed={row.weeklyResetPassed}
-                now={now}
-              />
-            </td>
-            <td className="py-2 pr-3 whitespace-nowrap">
-              {pct(row.sessionPct)}
-              {row.sessionResetsAt &&
-                row.sessionPct != null &&
-                row.sessionPct > 0 && (
-                  <div className="text-xs text-fg-3">
-                    {formatWeekdayFirst(row.sessionResetsAt)}
-                  </div>
+    <div>
+      <SortCaption
+        title="アカウントごと"
+        baseOrder="この PC で使用中 → 空き → ほかの PC が使用中 → 上限 → 不明。空きは使用率の低い順、上限は早く復活する順"
+        columns={columns}
+        sort={sort}
+        onReset={reset}
+      />
+      <div className="overflow-x-auto">
+        <table className="w-full text-sm">
+          <thead>
+            <SortHeaderRow columns={columns} sort={sort} onToggle={toggle} />
+          </thead>
+          <tbody>
+            {shown.map((row) => (
+              <tr
+                key={row.id}
+                className="border-b border-border last:border-0 align-top"
+              >
+                <td className="py-2 pr-3">
+                  <div className="font-medium text-fg-1">{row.label}</div>
+                  {row.reauthOn.length > 0 && (
+                    <div className="text-xs text-warning-text">
+                      再ログインが必要: {row.reauthOn.map(display).join("、")}
+                    </div>
+                  )}
+                </td>
+                <td className="py-2 pr-3">
+                  <StateCell row={row} now={now} />
+                </td>
+                {switching && (
+                  <td className="py-2 pr-3">
+                    <SwitchCell
+                      row={row}
+                      thisPc={switching.thisPc}
+                      isCurrent={row.id === switching.currentAccount}
+                      registered={switching.registered.has(row.id)}
+                      switching={switching.switching}
+                      onSwitch={switching.onSwitch}
+                      onLogin={switching.onLogin}
+                      loginBusy={switching.loginBusy}
+                      display={display}
+                    />
+                  </td>
                 )}
-            </td>
-            <td className="py-2 pr-3 whitespace-nowrap">
-              <ResetCreditsCell
-                left={row.resetCredits}
-                expiresAt={row.resetCreditsExpiresAt}
-                inUse={row.usedBy.length > 0}
-              />
-            </td>
-            <td className="py-2 whitespace-nowrap text-xs text-fg-3">
-              {formatAgo(row.queriedAt, now) ?? "—"}
-              {row.source && <div>{row.source}</div>}
-            </td>
-          </tr>
-        ))}
-      </tbody>
-    </table>
+                <td className="py-2 pr-3">
+                  {row.usedBy.length > 0 ? (
+                    <div className="flex flex-wrap gap-1">
+                      {row.usedBy.map((pc) => (
+                        <span key={pc} title={pc}>
+                          <Chip tone="info">{display(pc)}</Chip>
+                        </span>
+                      ))}
+                    </div>
+                  ) : (
+                    <span className="text-fg-3">—</span>
+                  )}
+                </td>
+                <td className="py-2 pr-3">
+                  {pct(row.weeklyPct)}
+                  <Bar value={row.weeklyPct} />
+                </td>
+                <td className="py-2 pr-3">
+                  <ResetCell
+                    resetsAt={row.weeklyResetsAt}
+                    passed={row.weeklyResetPassed}
+                    now={now}
+                  />
+                </td>
+                <td className="py-2 pr-3 whitespace-nowrap">
+                  {pct(row.sessionPct)}
+                  {row.sessionResetsAt &&
+                    row.sessionPct != null &&
+                    row.sessionPct > 0 && (
+                      <div className="text-xs text-fg-3">
+                        {formatWeekdayFirst(row.sessionResetsAt)}
+                      </div>
+                    )}
+                </td>
+                <td className="py-2 pr-3 whitespace-nowrap">
+                  <ResetCreditsCell
+                    left={row.resetCredits}
+                    expiresAt={row.resetCreditsExpiresAt}
+                    inUse={row.usedBy.length > 0}
+                  />
+                </td>
+                <td className="py-2 whitespace-nowrap text-xs text-fg-3">
+                  {formatAgo(row.queriedAt, now) ?? "—"}
+                  {row.source && <div>{row.source}</div>}
+                </td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
   );
 }
 
@@ -551,6 +597,31 @@ export function PcStatusPanel({ switcher }: PcStatusPanelProps = {}) {
   };
   const display = (pc: string) => (board ? pcDisplay(board, pc) : pc);
 
+  // 長く更新の無い PC を外す。確かめの窓を出してから、共有のその PC の file を消す
+  const [removing, setRemoving] = useState<PcRow | null>(null);
+  const [removePending, setRemovePending] = useState(false);
+  const removePc = async () => {
+    if (!removing || removing.updatedAt == null) return;
+    const { pc, updatedAt } = removing;
+    setRemovePending(true);
+    try {
+      await pcStatusApi.remove(pc, updatedAt);
+      // 外す前に始まった同期が後から返り、外した行を戻さないように
+      await queryClient.cancelQueries({ queryKey: PC_STATUS_QUERY_KEY });
+      queryClient.setQueryData<PcStatusBoard>(PC_STATUS_QUERY_KEY, (old) =>
+        old ? { ...old, pcs: old.pcs.filter((item) => item.pc !== pc) } : old,
+      );
+      toast.success("一覧から外しました");
+    } catch (error) {
+      toast.error(String(error));
+      // 更新があって断られた時は、今の状況を出す
+      void query.refetch();
+    } finally {
+      setRemovePending(false);
+      setRemoving(null);
+    }
+  };
+
   // 一覧からの切り替え: アカウントを結び付けたカードへ、カードの「使用」と同じ切り替えをする
   const byAccount = useMemo(
     () => (switcher ? accountProviders(switcher.providers) : null),
@@ -574,8 +645,22 @@ export function PcStatusPanel({ switcher }: PcStatusPanelProps = {}) {
     if (target.use) setWaitingCard(target);
     else void query.refetch();
   });
-  const loginFor: LoginFor = (row, use) =>
+  /** メールアドレスをコピーできたアカウント（ログインの案内にも出す） */
+  const [copiedFor, setCopiedFor] = useState<string | null>(null);
+  const loginFor: LoginFor = (row, use) => {
+    setCopiedFor(null);
+    // ブラウザのログインの画面に貼れるように。失敗してもログインは止めない
+    if (row.email) {
+      copyText(row.email).then(
+        () => {
+          setCopiedFor(row.id);
+          toast.success("メールアドレスをコピーしました");
+        },
+        () => toast.warning("メールアドレスをコピーできませんでした"),
+      );
+    }
     login.start({ id: row.id, label: row.label, use });
+  };
   useEffect(() => {
     if (!waitingCard || !byAccount?.has(waitingCard.id)) return;
     const id = waitingCard.id;
@@ -688,6 +773,9 @@ export function PcStatusPanel({ switcher }: PcStatusPanelProps = {}) {
                 <LoginToUseBar
                   login={login}
                   waitingCard={waitingCard?.label ?? null}
+                  emailCopied={
+                    login.target !== null && login.target.id === copiedFor
+                  }
                 />
               )}
               {suggestion && (
@@ -705,27 +793,32 @@ export function PcStatusPanel({ switcher }: PcStatusPanelProps = {}) {
                   display={display}
                 />
               )}
-              <div>
-                <div className="mb-1 text-xs font-medium text-fg-2">
-                  PC ごと
-                </div>
-                <div className="overflow-x-auto">
-                  <PcTable rows={pcRows} now={now} onSaveLabel={saveLabel} />
-                </div>
-              </div>
-              <div>
-                <div className="mb-1 text-xs font-medium text-fg-2">
-                  アカウントごと（使える順 → 早く復活する順）
-                </div>
-                <div className="overflow-x-auto">
-                  <AccountTable
-                    rows={accountRows}
-                    now={now}
-                    display={display}
-                    switching={switching}
-                  />
-                </div>
-              </div>
+              <PcTable
+                rows={pcRows}
+                now={now}
+                onSaveLabel={saveLabel}
+                onRemove={setRemoving}
+              />
+              <ConfirmDialog
+                isOpen={removing !== null}
+                title="一覧から外しますか？"
+                message={
+                  removing
+                    ? `${removing.label ?? removing.pc}（PC 名 ${removing.pc}・最終更新 ${formatAgo(removing.updatedAt, now)}）を、全 PC の一覧から外します。\nその PC でアプリがまた動けば、一覧に戻ります。`
+                    : ""
+                }
+                confirmText="外す"
+                cancelText="やめる"
+                pending={removePending}
+                onConfirm={() => void removePc()}
+                onCancel={() => setRemoving(null)}
+              />
+              <AccountTable
+                rows={accountRows}
+                now={now}
+                display={display}
+                switching={switching}
+              />
               <div className="text-xs text-fg-3">
                 この PC: {display(board.thisPc)} ・ 共有先: {board.repo}
                 （非公開）

@@ -6,6 +6,13 @@ use crate::commands::ClaudeAccountState;
 use crate::services::claude_account::{snapshot, usage};
 use crate::services::pc_status::{self, LocalAccount, PcStatusBoard};
 
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
+}
+
 /// この PC の状況を組み立て、要れば非公開 repo へ書き、全 PC 分を返す。
 /// 使用率はアプリが取ったもの（各カードの取得）か Claude Code のキャッシュを使い、ここでは新しく取らない。
 #[tauri::command]
@@ -62,11 +69,7 @@ pub async fn pc_status_sync(
                 }
             }
         }
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as i64;
-        let mut mine = pc_status::collect(&pc, current, locals, now_ms);
+        let mut mine = pc_status::collect(&pc, current, locals, now_ms());
         // Tailscale から PC の一覧（台数とオンラインかどうか）。アカウントは各 PC の書き出しから
         let tailnet = pc_status::tailnet_pcs();
         mine.tailnet_name = tailnet
@@ -88,6 +91,18 @@ pub async fn pc_status_set_label(
     tokio::task::spawn_blocking(move || {
         let config = pc_status::load_config(&crate::config::get_app_config_dir());
         pc_status::set_label(&config, &pc, &label)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+/// 長く更新の無い PC を一覧から外す（共有 repo のその PC の file を消す）。
+/// `updated_at` は画面で見ていた最終更新で、それから書き直されていれば外さない
+#[tauri::command]
+pub async fn pc_status_remove(pc: String, updated_at: i64) -> Result<(), String> {
+    tokio::task::spawn_blocking(move || {
+        let config = pc_status::load_config(&crate::config::get_app_config_dir());
+        pc_status::remove_pc(&config, &pc, updated_at, now_ms())
     })
     .await
     .map_err(|error| error.to_string())?
